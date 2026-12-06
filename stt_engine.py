@@ -3,10 +3,11 @@ KernalSounder — speech-to-text.
 
 Default backend: faster-whisper (CTranslate2, int8) running offline.
 
-With KS_STT_LANGUAGE=auto (default) a dual-model router runs:
-  - base.en locked to English
-  - Egyptian-Arabic (or multilingual base) locked to Arabic
-Then picks the better candidate by script + quality.
+With KS_STT_LANGUAGE=auto (default) one multilingual decode with language=None
+detects EN/AR. A second Arabic-locked decode runs only when the detect
+probability sits between STT_LANG_MIN_PROB and STT_LANG_HIGH_PROB. Confident
+detections cost exactly one decode. Below the low threshold the result is
+marked uncertain so the app asks the user to repeat.
 
 Optional backend: Google Web Speech through SpeechRecognition (needs internet).
 Both receive the same 16 kHz int16 audio from audio.MicStream.
@@ -20,6 +21,7 @@ import difflib
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple, Union
@@ -30,6 +32,7 @@ from arabic import has_arabic
 from config import (
     SAMPLE_RATE,
     STT_BACKEND,
+    STT_LANG_HIGH_PROB,
     STT_LANG_MIN_PROB,
     STT_LANGUAGE,
     STT_NETWORK_ERROR,
@@ -37,6 +40,7 @@ from config import (
     STT_VOCAB_PROMPT,
     STT_VOCAB_PROMPT_AR,
     WHISPER_BEAM_SIZE,
+    WHISPER_BEST_OF,
     WHISPER_COMPUTE_TYPE,
     WHISPER_DIR,
     WHISPER_MODEL,
@@ -60,6 +64,7 @@ class TranscriptionResult:
     language: Optional[str] = None
     language_probability: float = 0.0
     uncertain: bool = False
+    decode_count: int = 0
 
     def __str__(self) -> str:
         return self.text
@@ -235,13 +240,13 @@ class STTEngine:
         self.model_name_en = WHISPER_MODEL_EN
         self.language = (STT_LANGUAGE or "auto").lower()
         self._on_status = on_status
-        self._model = None          # multilingual / AR (or sole model)
-        self._model_en = None       # English-only (auto dual-router)
+        self._model = None          # multilingual (handles EN+AR) or locked-en model
+        self._model_en = None       # optional English-only when language=en
         self._load_lock = threading.Lock()
         self.ready = threading.Event()
         self.last_error: Optional[str] = None
         self.model_source: str = ""
-        self.model_origin: str = ""  # local | download
+        self.model_origin: str = ""  # local | download | deferred
         self.model_source_en: str = ""
         self.device: str = "cpu"
         self.compute_type: str = WHISPER_COMPUTE_TYPE
@@ -249,6 +254,7 @@ class STTEngine:
         self._prompt = _base_vocab_prompt("en" if self.language == "auto" else self.language)
         self._app_names: List[str] = []
         self._last_language: Optional[str] = None
+        self._last_decode_count: int = 0
 
     def set_app_names(self, names: List[str]) -> None:
         """Bias recognition toward the installed apps and the personal vocabulary."""
@@ -256,7 +262,7 @@ class STTEngine:
         self._prompt = self._build_prompt(self._prompt_language())
 
     def set_language(self, language: str) -> str:
-        """Switch speech mode to auto|en|ar. Loads the missing Whisper leg if needed."""
+        """Switch speech mode to auto|en|ar. Loads models lazily as needed."""
         mode = (language or "auto").strip().lower()
         if mode not in {"auto", "en", "ar"}:
             mode = "auto"
@@ -273,22 +279,82 @@ class STTEngine:
         return mode
 
     def _ensure_models_for_mode(self, mode: str) -> None:
-        """Lazily load the EN and/or AR Whisper legs required by the mode."""
-        if mode in {"auto", "ar"} and (self._model is None or (
-            self._model_en is not None and self._model is self._model_en
-        )):
-            self._load_ar_model()
-            self._warm(self._model, "ar" if mode in {"auto", "ar"} else mode)
-        if mode in {"auto", "en"} and self._model_en is None:
+        """Load only what the mode needs. Auto defers until first utterance."""
+        if mode == "auto":
+            # Multilingual stays lazy — first Arabic/auto utterance loads it.
+            self.bilingual = True
+            return
+        if mode == "ar":
+            self._ensure_multilingual(reason="language=ar")
+            return
+        if mode == "en":
+            self._ensure_english(reason="language=en")
+
+    def _has_multilingual(self) -> bool:
+        return self._model is not None and not _is_english_only_model(self.model_name)
+
+    def _load_multilingual_unlocked(self, reason: str) -> None:
+        """Caller must hold _load_lock."""
+        if self._has_multilingual():
+            return
+        started = time.monotonic()
+        if self._model is not None and _is_english_only_model(self.model_name):
+            self._model = None
+        if not self.model_name or _is_english_only_model(self.model_name):
+            self.model_name = (
+                WHISPER_MODEL if not _is_english_only_model(WHISPER_MODEL)
+                else WHISPER_MODEL_AR_FALLBACK
+            )
+        self._status(f"Loading speech model ({self.model_name})…")
+        self._load_ar_model()
+        self._warm(self._model, None)
+        ms = (time.monotonic() - started) * 1000
+        _LOG.info(
+            "MODEL_LOAD multilingual name=%s origin=%s reason=%s took=%.0fms",
+            self.model_name, self.model_origin, reason, ms,
+        )
+        print(
+            f"MODEL_LOAD multilingual name={self.model_name} "
+            f"origin={self.model_origin} reason={reason} took={ms:.0f}ms",
+            flush=True,
+        )
+
+    def _ensure_multilingual(self, reason: str = "utterance") -> None:
+        """Load the multilingual model once and keep it."""
+        with self._load_lock:
+            self._load_multilingual_unlocked(reason)
+
+    def _ensure_english(self, reason: str = "language=en") -> None:
+        """English-locked mode: prefer base.en, else multilingual locked to en."""
+        with self._load_lock:
+            if self._model_en is not None or (
+                self._model is not None and _is_english_only_model(self.model_name)
+            ):
+                return
+            if self._has_multilingual():
+                return
+            started = time.monotonic()
             en_name, en_source, en_origin = self._resolve_named_source(self.model_name_en)
             self.model_name_en = en_name
             self.model_source_en = en_source
-            self._model_en = self._make_whisper(en_source)
-            self._warm(self._model_en, "en")
-            _LOG.info("English STT leg ready: name=%s origin=%s", en_name, en_origin)
-        if mode == "en" and self._model_en is None and self._model is not None:
-            # Multilingual fallback locked to English.
-            pass
+            self._status(f"Loading English speech model ({en_name})…")
+            try:
+                self._model_en = self._make_whisper(en_source)
+                self._warm(self._model_en, "en")
+                if self._model is None:
+                    self._model = self._model_en
+                    self.model_name = en_name
+                    self.model_source = en_source
+                    self.model_origin = en_origin
+                    self.bilingual = False
+                ms = (time.monotonic() - started) * 1000
+                _LOG.info(
+                    "MODEL_LOAD english name=%s origin=%s reason=%s took=%.0fms",
+                    en_name, en_origin, reason, ms,
+                )
+            except Exception as exc:
+                _LOG.warning("English model failed (%s); falling back to multilingual", exc)
+                self._load_multilingual_unlocked(f"{reason}-fallback")
 
     def _prompt_language(self) -> str:
         if self.language == "auto":
@@ -330,8 +396,9 @@ class STTEngine:
 
     def describe(self) -> str:
         if self.backend == "whisper":
-            if self.language == "auto" and self._model_en is not None:
-                return f"offline whisper dual [{self.model_name_en}+{self.model_name}/auto]"
+            if self.language == "auto":
+                name = self.model_name if self._has_multilingual() else f"{self.model_name or 'base'}(lazy)"
+                return f"offline whisper {name} [auto/detect]"
             bi = "bilingual" if self.bilingual else "en-only"
             return f"offline whisper {self.model_name} [{self.language}/{bi}]"
         return "Google Web Speech (online)"
@@ -339,17 +406,19 @@ class STTEngine:
     def load_report(self) -> str:
         """One-line summary of what was loaded (for logs / console)."""
         if self.language == "auto":
-            en = self.model_name_en if self._model_en is not None or not self.ready.is_set() else "?"
+            state = "loaded" if self._has_multilingual() else "deferred"
             return (
-                f"Speech model: dual en={en} ar={self.model_name} "
+                f"Speech model: multilingual={self.model_name} state={state} "
                 f"origin={self.model_origin or '?'} compute={self.compute_type} "
-                f"device={self.device} language=auto bilingual=yes router=dual"
+                f"device={self.device} language=auto bilingual=yes router=detect "
+                f"en_leg=no beam={WHISPER_BEAM_SIZE} best_of={WHISPER_BEST_OF}"
             )
         return (
             f"Speech model: name={self.model_name} source={self.model_source or '?'} "
             f"origin={self.model_origin or '?'} compute={self.compute_type} "
             f"device={self.device} language={self.language} "
-            f"bilingual={'yes' if self.bilingual else 'no'}"
+            f"bilingual={'yes' if self.bilingual else 'no'} "
+            f"beam={WHISPER_BEAM_SIZE} best_of={WHISPER_BEST_OF}"
         )
 
     def load(self) -> bool:
@@ -449,45 +518,31 @@ class STTEngine:
         self.compute_type = WHISPER_COMPUTE_TYPE
 
         if self.language == "auto":
-            self._status(f"Loading speech models ({self.model_name_en} + {self.model_name})…")
+            # Do not load the multilingual (Arabic-capable) model at startup.
+            # First utterance loads it once and keeps it.
+            self.bilingual = True
+            self.model_origin = "deferred"
+            self._model = None
+            self._model_en = None
+            _LOG.info(
+                "MODEL_LOAD deferred multilingual=%s (auto mode; loads on first utterance)",
+                self.model_name,
+            )
+            print(
+                f"MODEL_LOAD deferred multilingual={self.model_name} "
+                f"(auto; loads on first utterance)",
+                flush=True,
+            )
+        elif self.language == "en":
+            self._ensure_english(reason="startup")
         else:
-            self._status(f"Loading speech model ({self.model_name})…")
-
-        if self.language == "en":
-            en_name, en_source, en_origin = self._resolve_named_source(self.model_name_en)
-            self.model_name = en_name
-            self.model_name_en = en_name
-            self.model_source = en_source
-            self.model_source_en = en_source
-            self.model_origin = en_origin
-            self.bilingual = False
-            self._model_en = self._make_whisper(en_source)
-            self._model = self._model_en
-            self._warm(self._model_en, "en")
-        else:
-            self._load_ar_model()
-            self._warm(self._model, "ar" if self.language in {"auto", "ar"} else self.language)
-            if self.language == "auto":
-                en_name, en_source, en_origin = self._resolve_named_source(self.model_name_en)
-                self.model_name_en = en_name
-                self.model_source_en = en_source
-                try:
-                    self._model_en = self._make_whisper(en_source)
-                    self._warm(self._model_en, "en")
-                    _LOG.info(
-                        "English STT leg ready: name=%s origin=%s", en_name, en_origin,
-                    )
-                except Exception as exc:
-                    self._model_en = None
-                    _LOG.warning("English STT leg failed to load (%s); using multilingual only", exc)
+            self._ensure_multilingual(reason="startup-ar")
 
         line = self.load_report()
         _LOG.info(line)
         print(line, flush=True)
 
         self._prompt = self._build_prompt(self._prompt_language())
-        if self.language in {"auto", "ar"} and not self.bilingual and self._model_en is None:
-            _LOG.warning("Loaded model cannot transcribe Arabic; Arabic utterances will be empty.")
 
     @staticmethod
     def _google_available() -> bool:
@@ -521,8 +576,11 @@ class STTEngine:
         model=None,
     ) -> Tuple[str, Optional[str], float, float]:
         model = model if model is not None else self._model
+        beam = max(1, WHISPER_BEAM_SIZE)
+        best_of = max(1, WHISPER_BEST_OF)
         kwargs = dict(
-            beam_size=max(1, WHISPER_BEAM_SIZE),
+            beam_size=beam,
+            best_of=best_of if best_of > 1 else beam,
             patience=1.0,
             temperature=0.0,
             condition_on_previous_text=False,
@@ -547,164 +605,138 @@ class STTEngine:
         text = " ".join(parts).strip()
         detected = _normalize_lang_code(getattr(info, "language", None))
         prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+        self._last_decode_count += 1
         return text, detected, prob, _mean_logprob(segs)
 
     def _transcribe_whisper(self, audio: np.ndarray) -> TranscriptionResult:
         samples = self._pad_samples(audio.astype(np.float32) / 32768.0)
+        self._last_decode_count = 0
 
         if self.language == "auto":
             return self._transcribe_auto(samples)
 
-        # Fixed language — prefer EN model when speaking English only.
-        model = self._active_model(self.language)
         if self.language.startswith("ar"):
-            # Probe without prompt first so اقفل is not overwritten by افتح examples.
-            probe, detected, prob, probe_lp = self._transcribe_once(
+            self._ensure_multilingual(reason="locked-ar")
+        else:
+            self._ensure_english(reason="locked-en")
+
+        model = self._active_model(self.language)
+        prompt = self._build_prompt(self.language)
+        # Single decode for locked modes (weak-machine default).
+        text, detected, prob, _lp = self._transcribe_once(
+            samples, self.language, prompt, model=model,
+        )
+        if _looks_like_prompt_echo(text, prompt):
+            text = ""
+        # Locked AR: if prompt flipped polarity, fall back to a promptless pass.
+        if self.language.startswith("ar") and text and _command_polarity(text):
+            pass
+        elif self.language.startswith("ar") and not text:
+            probe, detected, prob, _ = self._transcribe_once(
                 samples, "ar", None, model=model,
             )
-            prompt = self._build_prompt("ar")
-            text, _, _, ref_lp = self._transcribe_once(
-                samples, "ar", prompt, model=model,
-            )
-            if _looks_like_prompt_echo(text, prompt):
-                text = ""
-            if probe and _command_polarity(probe):
-                text = _safe_ar_refine(probe, text if ref_lp >= probe_lp - 0.35 else "")
-            elif not text:
-                text = probe
-            if _looks_like_prompt_echo(text, prompt):
-                text = probe or ""
-        else:
-            prompt = self._build_prompt(self.language)
-            text, detected, prob, _lp = self._transcribe_once(
-                samples, self.language, prompt, model=model,
-            )
-            if _looks_like_prompt_echo(text, prompt):
-                text = ""
+            text = probe
         lang = _normalize_lang_code(detected) or self.language
         self._last_language = lang
         _LOG.info(
-            "STT detected language=%s prob=%.2f transcript=%r",
-            lang, prob if detected else 1.0, text,
+            "STT detected language=%s prob=%.2f decodes=%d transcript=%r",
+            lang, prob if detected else 1.0, self._last_decode_count, text,
         )
         return TranscriptionResult(
             text=text,
             language=lang,
             language_probability=prob if detected else 1.0,
+            decode_count=self._last_decode_count,
         )
 
     def _transcribe_auto(self, samples: np.ndarray) -> TranscriptionResult:
-        """Dual locked passes: English tiny.en + Arabic multilingual; English default."""
-        en_prompt = self._build_prompt("en")
-        ar_prompt = self._build_prompt("ar")
+        """One detect decode; optional second AR decode only when mid-confidence."""
+        self._ensure_multilingual(reason="first-auto-utterance")
+        model = self._model
 
-        en_model = self._model_en if self._model_en is not None else self._model
-        en_text, _, en_prob, en_lp = self._transcribe_once(
-            samples, "en", en_prompt, model=en_model,
+        draft, detected, prob, _lp = self._transcribe_once(
+            samples, None, None, model=model,
         )
-        if _looks_like_prompt_echo(en_text, en_prompt):
-            en_text = ""
-
-        # Probe Arabic WITHOUT the vocab prompt — the prompt made forced-ar invent
-        # confident junk over real English ("open google" → random Arabic).
-        ar_text, _, ar_prob, ar_lp = self._transcribe_once(
-            samples, "ar", None, model=self._model,
-        )
-
-        en_score = _candidate_score(en_text, "en", en_lp, en_prompt)
-        ar_score = _candidate_score(ar_text, "ar", ar_lp, "")
-
-        _LOG.info(
-            "STT dual en=%r (s=%.2f lp=%.2f) ar=%r (s=%.2f lp=%.2f)",
-            en_text, en_score, en_lp, ar_text, ar_score, ar_lp,
-        )
-
-        if _prefer_arabic(en_text, en_score, en_lp, ar_text, ar_score, ar_lp):
-            # Refine only to recover brand names; never let the prompt flip اقفل↔افتح.
-            if not _command_polarity(ar_text):
-                refined, _, _, ref_lp = self._transcribe_once(
-                    samples, "ar", ar_prompt, model=self._model,
-                )
-                if (
-                    refined
-                    and not _looks_like_prompt_echo(refined, ar_prompt)
-                    and has_arabic(refined)
-                    and ref_lp >= ar_lp - 0.35
-                ):
-                    ar_text = _safe_ar_refine(ar_text, refined)
-            elif "google" not in ar_text.lower() and "جوجل" not in ar_text and "كروم" not in ar_text:
-                # Soft refine for brand spelling only when probe already has a verb.
-                refined, _, _, ref_lp = self._transcribe_once(
-                    samples, "ar", ar_prompt, model=self._model,
-                )
-                if (
-                    refined
-                    and not _looks_like_prompt_echo(refined, ar_prompt)
-                    and ref_lp >= ar_lp - 0.25
-                ):
-                    ar_text = _safe_ar_refine(ar_text, refined)
-            self._last_language = "ar"
-            conf = max(float(ar_prob or 0.0), 0.7)
-            _LOG.info("STT detected language=ar prob=%.2f transcript=%r", conf, ar_text)
-            return TranscriptionResult(
-                text=ar_text, language="ar", language_probability=conf,
-            )
-
-        if en_score > -100 and en_text:
-            self._last_language = "en"
-            conf = max(float(en_prob or 0.0), 0.7)
-            _LOG.info("STT detected language=en prob=%.2f transcript=%r", conf, en_text)
-            return TranscriptionResult(
-                text=en_text, language="en", language_probability=conf,
-            )
-
-        if ar_score > -100 and ar_text and has_arabic(ar_text):
-            self._last_language = "ar"
-            return TranscriptionResult(
-                text=ar_text, language="ar", language_probability=max(float(ar_prob or 0.0), 0.55),
-            )
-
-        # Fallback: free detect on multilingual model (rare).
-        draft, detected, prob, _ = self._transcribe_once(samples, None, None, model=self._model)
         detected = _normalize_lang_code(detected)
-        if detected in {"en", "ar"} and prob >= STT_LANG_MIN_PROB and draft:
-            if detected == "ar" and not has_arabic(draft):
-                pass
-            elif detected == "en" and has_arabic(draft):
-                pass
-            else:
-                prompt = self._build_prompt(detected)
-                text, _, _, _ = self._transcribe_once(
-                    samples, detected, prompt,
-                    model=self._model_en if detected == "en" and self._model_en else self._model,
-                )
-                if text and not _looks_like_prompt_echo(text, prompt):
-                    self._last_language = detected
-                    _LOG.info(
-                        "STT detected language=%s prob=%.2f transcript=%r",
-                        detected, prob, text,
-                    )
-                    return TranscriptionResult(
-                        text=text, language=detected, language_probability=prob,
-                    )
-
-        # Last resort: usable draft with clear script — do not discard as uncertain.
-        if draft and has_arabic(draft):
-            self._last_language = "ar"
-            return TranscriptionResult(text=draft, language="ar", language_probability=max(prob, 0.5))
-        if draft and re.search(r"[A-Za-z]{2,}", draft):
-            self._last_language = "en"
-            return TranscriptionResult(text=draft, language="en", language_probability=max(prob, 0.5))
+        low = STT_LANG_MIN_PROB
+        high = STT_LANG_HIGH_PROB
 
         _LOG.info(
-            "STT language uncertain: detected=%s prob=%.2f transcript=%r",
+            "STT detect lang=%s prob=%.2f text=%r",
             detected, prob, draft,
         )
+
+        if detected not in {"en", "ar"} or prob < low:
+            _LOG.info(
+                "STT language uncertain: detected=%s prob=%.2f transcript=%r",
+                detected, prob, draft,
+            )
+            return TranscriptionResult(
+                text=draft or "",
+                language=detected,
+                language_probability=prob,
+                uncertain=True,
+                decode_count=self._last_decode_count,
+            )
+
+        # Mid-confidence Arabic only → second locked decode with vocab prompt.
+        if detected == "ar" and low <= prob < high:
+            ar_prompt = self._build_prompt("ar")
+            refined, _, _, ref_lp = self._transcribe_once(
+                samples, "ar", ar_prompt, model=model,
+            )
+            if refined and not _looks_like_prompt_echo(refined, ar_prompt):
+                draft = _safe_ar_refine(draft, refined) if draft else refined
+            elif not draft:
+                draft = refined
+            # Script sanity: AR path should show Arabic letters.
+            if draft and not has_arabic(draft):
+                _LOG.info("STT AR refine lacked Arabic script; uncertain")
+                return TranscriptionResult(
+                    text=draft,
+                    language="ar",
+                    language_probability=prob,
+                    uncertain=True,
+                    decode_count=self._last_decode_count,
+                )
+
+        # Confident EN/AR (or mid EN): keep the single detect transcript.
+        if detected == "en" and has_arabic(draft or ""):
+            # Detect said English but script is Arabic — treat as AR if letters enough.
+            if _arabic_letter_count(draft) >= 3:
+                detected = "ar"
+            else:
+                return TranscriptionResult(
+                    text=draft or "",
+                    language=detected,
+                    language_probability=prob,
+                    uncertain=True,
+                    decode_count=self._last_decode_count,
+                )
+        if detected == "ar" and draft and not has_arabic(draft):
+            # Detect said Arabic but no Arabic script — ask to repeat.
+            return TranscriptionResult(
+                text=draft,
+                language="ar",
+                language_probability=prob,
+                uncertain=True,
+                decode_count=self._last_decode_count,
+            )
+
+        en_prompt = self._build_prompt("en")
+        if detected == "en" and _looks_like_prompt_echo(draft or "", en_prompt):
+            draft = ""
+
+        self._last_language = detected
+        _LOG.info(
+            "STT detected language=%s prob=%.2f decodes=%d transcript=%r",
+            detected, prob, self._last_decode_count, draft,
+        )
         return TranscriptionResult(
-            text=draft or en_text or ar_text,
+            text=draft or "",
             language=detected,
             language_probability=prob,
-            uncertain=True,
+            decode_count=self._last_decode_count,
         )
 
     def verify_keyword(self, audio: np.ndarray, phrase: str,
@@ -714,13 +746,22 @@ class STTEngine:
         No vocabulary prompt here on purpose: a prompt makes the model "hear" the
         wake word in look-alikes such as "hi founder".
         """
+        if self.backend != "whisper" or not self.ready.is_set():
+            return None, ""
+        # Lazy: wake verify can load multilingual once, then reuse.
+        if self._model is None and self._model_en is None:
+            try:
+                self._ensure_multilingual(reason="wake-verify")
+            except Exception as exc:
+                _LOG.warning("Wake verify model load failed: %s", exc)
+                return None, ""
         model = self._model_en if self._model_en is not None else self._model
-        if self.backend != "whisper" or not self.ready.is_set() or model is None:
+        if model is None:
             return None, ""
         keyword = re.sub(r"[^a-z]", "", phrase.lower().split()[-1])
         samples = audio.astype(np.float32) / 32768.0
         segments, _info = model.transcribe(
-            samples, language="en", beam_size=1, temperature=0.0,
+            samples, language="en", beam_size=1, best_of=1, temperature=0.0,
             condition_on_previous_text=False, without_timestamps=True, vad_filter=False,
             task="transcribe",
         )

@@ -96,40 +96,46 @@ WAKE_WORDS_TO_STRIP = (
 # --- Command capture (voice activity detection) -------------------------------
 VAD_AGGRESSIVENESS = 2
 CAPTURE_START_TIMEOUT_SEC = 4.0           # wait this long for the user to start talking
-CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.95)  # don't cut trailing words
-CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 10.0)
+# Short defaults for weak VMs; raise KS_CAPTURE_* on a strong machine.
+CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.70)
+CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 6.0)
 CAPTURE_MIN_SPEECH_SEC = 0.30
 
 # --- Speech-to-text -----------------------------------------------------------
 # whisper = offline faster-whisper (default) · google = SpeechRecognition cloud API
 STT_BACKEND = _env("KS_STT", "whisper").lower()
-# auto = per-utterance EN/AR router (base.en + Arabic / multilingual model).
+# auto = one multilingual detect pass (+ optional second AR pass when mid-confidence).
 STT_LANGUAGE = _env("KS_STT_LANGUAGE", "auto").strip().lower() or "auto"
 if STT_LANGUAGE not in {"auto", "en", "ar"}:
     STT_LANGUAGE = "auto"
-# Accuracy defaults (tiny was too weak). Override with KS_WHISPER_MODEL(_EN).
+# Multilingual model handles both EN and AR in auto mode (no separate EN leg).
+# Optional Egyptian: KS_WHISPER_MODEL=moeshawky/faster-whisper-small-egyptian-arabic
 WHISPER_MODEL_EN = _env("KS_WHISPER_MODEL_EN", "base.en")
-# Multilingual base for Arabic (much stronger than tiny). Optional Egyptian:
-# KS_WHISPER_MODEL=moeshawky/faster-whisper-small-egyptian-arabic
 _WHISPER_MODEL_ENV = _env("KS_WHISPER_MODEL", "")
-_WHISPER_AR_DEFAULT = "base"
+_WHISPER_MULTI_DEFAULT = "base"
 if _WHISPER_MODEL_ENV:
     WHISPER_MODEL = _WHISPER_MODEL_ENV
-elif STT_LANGUAGE in {"auto", "ar"}:
-    WHISPER_MODEL = _WHISPER_AR_DEFAULT
-else:
+elif STT_LANGUAGE == "en":
     WHISPER_MODEL = WHISPER_MODEL_EN
+else:
+    WHISPER_MODEL = _WHISPER_MULTI_DEFAULT
 WHISPER_MODEL_AR_FALLBACK = _env("KS_WHISPER_MODEL_FALLBACK", "base")
 WHISPER_COMPUTE_TYPE = _env("KS_WHISPER_COMPUTE", "int8")
-WHISPER_THREADS = max(1, min(4, os.cpu_count() or 2))
-# Beam search: 1 is greedy/noisy; 5 is much more accurate on short commands.
-WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 5))
+WHISPER_THREADS = max(1, min(2, os.cpu_count() or 2))
+# Weak-machine defaults: greedy decode. Raise KS_WHISPER_BEAM / BEST_OF on a strong PC.
+WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 1))
+WHISPER_BEST_OF = int(_env_float("KS_WHISPER_BEST_OF", 1))
 WHISPER_DIR = MODELS_DIR / "whisper"
 STT_NETWORK_ERROR = "Network error. Google speech recognition requires internet."
-# Kept for logs / optional single-model detect; dual-router auto mode rarely needs it.
+# Detect confidence: below low → ask to repeat; AR between low/high → second decode.
 STT_LANG_MIN_PROB = _env_float("KS_STT_LANG_MIN_PROB", 0.45)
+STT_LANG_HIGH_PROB = _env_float("KS_STT_LANG_HIGH_PROB", 0.80)
 # Pad short clips so Whisper sees clearer word edges.
-STT_PAD_SEC = _env_float("KS_STT_PAD", 0.25)
+STT_PAD_SEC = _env_float("KS_STT_PAD", 0.15)
+# How often to log idle process CPU / RSS while running.
+IDLE_STATS_SEC = _env_float("KS_IDLE_STATS", 30.0)
+# Cache psutil process-name scans for app triggers.
+TRIGGER_PROCESS_CACHE_SEC = _env_float("KS_TRIGGER_PROC_CACHE", 10.0)
 
 # Biases the recognizer toward the command vocabulary (big accuracy win).
 STT_VOCAB_PROMPT = (

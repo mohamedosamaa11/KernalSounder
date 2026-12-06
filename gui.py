@@ -564,17 +564,24 @@ class KernelSounderGUI:
         c.create_polygon(pts, smooth=True, splinesteps=20, **kw)
 
     def _start_bot_anim(self) -> None:
+        # 1 fps blink; pause entirely when the window is unfocused or hidden.
         def tick() -> None:
             self._bot_job = None
-            if self.dashboard_visible:
+            focused = False
+            try:
+                focused = bool(self.dashboard_visible and self.root.focus_displayof() is not None)
+            except tk.TclError:
+                focused = False
+            if focused:
                 self._paint_bot()
             try:
-                self._bot_job = self.root.after(140, tick)
+                self._bot_job = self.root.after(1000, tick)
             except tk.TclError:
                 pass
 
         def first() -> None:
             self.bot_canvas.bind("<Configure>", lambda _e: self._paint_bot())
+            self.root.bind("<FocusIn>", lambda _e: self._paint_bot())
             tick()
 
         self._bot_job = self.root.after(80, first)

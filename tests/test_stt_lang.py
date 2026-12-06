@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from nlp_engine import fallback_text, help_text, parse_command
 from security import Intent
@@ -39,7 +39,6 @@ class CandidateScoreTests(unittest.TestCase):
         self.assertGreater(_candidate_score("open browser", "en", -0.2, "Voice commands"), -1)
 
     def test_english_beats_thin_arabic_hallucination(self):
-        # Live-bug case: en='open google.' vs forced-ar junk with better score bias.
         en_text, en_lp = "open google.", -0.24
         ar_text, ar_lp = "حسن.", -0.14
         en_score = _candidate_score(en_text, "en", en_lp, "Voice commands")
@@ -74,68 +73,79 @@ class NlpLanguageRoutingTests(unittest.TestCase):
 
 class AutoDetectRoutingTests(unittest.TestCase):
     def _engine(self):
-        engine = STTEngine(backend="whisper", model="tiny")
+        engine = STTEngine(backend="whisper", model="base")
         engine.language = "auto"
         engine.ready.set()
+        engine.model_name = "base"
         engine._model = MagicMock()
-        engine._model_en = MagicMock()
+        engine._model_en = None
         engine.bilingual = True
         return engine
 
-    def test_auto_prefers_english_leg(self):
+    def test_confident_english_one_decode(self):
         engine = self._engine()
-        info_en = MagicMock(language="en", language_probability=0.9)
-        info_ar = MagicMock(language="ar", language_probability=0.4)
-        seg_en = MagicMock(text="list files", no_speech_prob=0.1, avg_logprob=-0.2)
-        # Thin forced-ar hallucination — must not steal English.
-        seg_ar = MagicMock(text="نعم", no_speech_prob=0.1, avg_logprob=-0.1)
-
-        engine._model_en.transcribe.return_value = ([seg_en], info_en)
-        engine._model.transcribe.return_value = ([seg_ar], info_ar)
-
-        import numpy as np
-
-        en = engine.transcribe(np.zeros(16000, dtype=np.int16))
-        self.assertEqual(en.language, "en")
-        self.assertFalse(en.uncertain)
-        self.assertEqual(parse_command(en.text, language=en.language).intent, Intent.LIST_FILES)
-        engine._model_en.transcribe.assert_called()
-        engine._model.transcribe.assert_called()
-
-    def test_auto_prefers_arabic_script(self):
-        engine = self._engine()
-        info_en = MagicMock(language="en", language_probability=0.5)
-        info_ar = MagicMock(language="ar", language_probability=0.7)
-        seg_en = MagicMock(text="open the files", no_speech_prob=0.1, avg_logprob=-0.9)
-        seg_ar = MagicMock(text="وريني الملفات", no_speech_prob=0.1, avg_logprob=-0.25)
-        seg_ar_ref = MagicMock(text="وريني الملفات", no_speech_prob=0.1, avg_logprob=-0.2)
-
-        engine._model_en.transcribe.return_value = ([seg_en], info_en)
-        # Probe (no prompt) then refine (with prompt).
-        engine._model.transcribe.side_effect = [
-            ([seg_ar], info_ar),
-            ([seg_ar_ref], info_ar),
-        ]
-
-        import numpy as np
-
-        ar = engine.transcribe(np.zeros(16000, dtype=np.int16))
-        self.assertEqual(ar.language, "ar")
-        self.assertFalse(ar.uncertain)
-        self.assertIn("ملفات", ar.text)
-        self.assertEqual(parse_command(ar.text, language=ar.language).intent, Intent.LIST_FILES)
-
-    def test_low_quality_both_legs_uncertain(self):
-        engine = self._engine()
-        info = MagicMock(language="nn", language_probability=0.2)
-        seg = MagicMock(text="", no_speech_prob=0.9, avg_logprob=-1.2)
-        engine._model_en.transcribe.return_value = ([seg], info)
+        info = MagicMock(language="en", language_probability=0.92)
+        seg = MagicMock(text="list files", no_speech_prob=0.1, avg_logprob=-0.2)
         engine._model.transcribe.return_value = ([seg], info)
 
         import numpy as np
 
-        result = engine.transcribe(np.zeros(16000, dtype=np.int16))
+        with patch.object(engine, "_ensure_multilingual"):
+            result = engine.transcribe(np.zeros(16000, dtype=np.int16))
+        self.assertEqual(result.language, "en")
+        self.assertFalse(result.uncertain)
+        self.assertEqual(result.decode_count, 1)
+        self.assertEqual(engine._model.transcribe.call_count, 1)
+        self.assertEqual(parse_command(result.text, language=result.language).intent, Intent.LIST_FILES)
+
+    def test_confident_arabic_one_decode(self):
+        engine = self._engine()
+        info = MagicMock(language="ar", language_probability=0.88)
+        seg = MagicMock(text="وريني الملفات", no_speech_prob=0.1, avg_logprob=-0.25)
+        engine._model.transcribe.return_value = ([seg], info)
+
+        import numpy as np
+
+        with patch.object(engine, "_ensure_multilingual"):
+            result = engine.transcribe(np.zeros(16000, dtype=np.int16))
+        self.assertEqual(result.language, "ar")
+        self.assertFalse(result.uncertain)
+        self.assertEqual(result.decode_count, 1)
+        self.assertEqual(engine._model.transcribe.call_count, 1)
+        self.assertEqual(parse_command(result.text, language=result.language).intent, Intent.LIST_FILES)
+
+    def test_mid_arabic_second_decode(self):
+        engine = self._engine()
+        info1 = MagicMock(language="ar", language_probability=0.60)
+        info2 = MagicMock(language="ar", language_probability=0.70)
+        seg1 = MagicMock(text="وريني الملفات", no_speech_prob=0.1, avg_logprob=-0.4)
+        seg2 = MagicMock(text="وريني الملفات", no_speech_prob=0.1, avg_logprob=-0.2)
+        engine._model.transcribe.side_effect = [
+            ([seg1], info1),
+            ([seg2], info2),
+        ]
+
+        import numpy as np
+
+        with patch.object(engine, "_ensure_multilingual"):
+            result = engine.transcribe(np.zeros(16000, dtype=np.int16))
+        self.assertEqual(result.language, "ar")
+        self.assertFalse(result.uncertain)
+        self.assertEqual(result.decode_count, 2)
+        self.assertEqual(engine._model.transcribe.call_count, 2)
+
+    def test_low_prob_uncertain(self):
+        engine = self._engine()
+        info = MagicMock(language="en", language_probability=0.20)
+        seg = MagicMock(text="hmm", no_speech_prob=0.4, avg_logprob=-1.0)
+        engine._model.transcribe.return_value = ([seg], info)
+
+        import numpy as np
+
+        with patch.object(engine, "_ensure_multilingual"):
+            result = engine.transcribe(np.zeros(16000, dtype=np.int16))
         self.assertTrue(result.uncertain)
+        self.assertEqual(result.decode_count, 1)
 
 
 if __name__ == "__main__":

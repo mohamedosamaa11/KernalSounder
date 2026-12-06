@@ -39,6 +39,7 @@ from config import (
     APP_NAME,
     CONFIRM_TIMEOUT_SEC,
     EARCON,
+    IDLE_STATS_SEC,
     LOG_FILE,
     MIC_DEVICE,
     MONITOR_INTERVAL_SEC,
@@ -108,6 +109,7 @@ class KernelSounder:
         self._pending_at = 0.0
         self._state = "idle"
         self._capture_reason = ""
+        self._capture_t0 = 0.0
         self._manual = threading.Event()
         self._enroll = None
         self._wizard = None
@@ -116,6 +118,8 @@ class KernelSounder:
         self._abort_quiet = False
         self._followup_after_tts = False
         self._wake_dirty = False
+        self._idle_stats_at = 0.0
+        self._timing: dict = {}
         self.mic: Optional[MicStream] = None
         self.wake = None
         self.wake_aliases: list = []
@@ -498,6 +502,7 @@ class KernelSounder:
         self._abort.clear()
         self._finish_now.clear()
         self._capture_reason = reason
+        self._capture_t0 = time.monotonic()
         self._state = "capture"
         self.gui.emit("listen", active=True)
         if reason == "wake" and EARCON:
@@ -533,11 +538,16 @@ class KernelSounder:
 
         if status == "done":
             audio = self.recorder.audio()
+            capture_ms = (time.monotonic() - self._capture_t0) * 1000.0
             self._state = "processing"
             self.gui.emit("listen", active=False)
             self._ui("thinking", "Working on it…", "muted")
-            threading.Thread(target=self._handle_audio, args=(audio, reason),
-                             name="ks-stt", daemon=True).start()
+            threading.Thread(
+                target=self._handle_audio,
+                args=(audio, reason, capture_ms),
+                name="ks-stt",
+                daemon=True,
+            ).start()
         elif status == "timeout":
             self._state = "idle"
             self.gui.emit("listen", active=False)
@@ -550,7 +560,7 @@ class KernelSounder:
             else:
                 self._ui("result", "I didn't hear a command.", "muted")
 
-    def _handle_audio(self, audio, reason: str) -> None:
+    def _handle_audio(self, audio, reason: str, capture_ms: float = 0.0) -> None:
         try:
             if not self.stt.ready.is_set():
                 self._ui("thinking", "Loading the speech model…", "muted")
@@ -558,12 +568,14 @@ class KernelSounder:
             result = self.stt.transcribe(audio)
             if not isinstance(result, TranscriptionResult):
                 result = TranscriptionResult(text=str(result or ""))
+            stt_ms = (time.monotonic() - started) * 1000.0
             logging.info(
-                "STT %.2fs for %.1fs audio: lang=%s p=%.2f text=%r",
-                time.monotonic() - started,
+                "STT %.0fms for %.1fs audio: lang=%s p=%.2f decodes=%d text=%r",
+                stt_ms,
                 len(audio) / 16000,
                 result.language,
                 result.language_probability,
+                getattr(result, "decode_count", 0),
                 result.text,
             )
         except STTNetworkError as exc:
@@ -587,6 +599,12 @@ class KernelSounder:
             )
             self.gui.emit("status", text=f"language uncertain ({result.language or '?'} "
                                          f"{result.language_probability:.0%})")
+            logging.info(
+                "TIMING cmd capture=%.0fms stt=%.0fms nlu=0ms action=0ms total=%.0fms "
+                "decodes=%d uncertain=1 text=%r",
+                capture_ms, stt_ms, capture_ms + stt_ms,
+                getattr(result, "decode_count", 0), result.text,
+            )
             self._ui("result", msg, "warn")
             self.tts.speak(msg)
             return
@@ -603,9 +621,24 @@ class KernelSounder:
         nlu_lang = result.language
         if self.stt.language in {"en", "ar"}:
             nlu_lang = self.stt.language
-        self._handle_text(result.text, source="voice", language=nlu_lang)
+        self._handle_text(
+            result.text,
+            source="voice",
+            language=nlu_lang,
+            capture_ms=capture_ms,
+            stt_ms=stt_ms,
+            decode_count=getattr(result, "decode_count", 0),
+        )
 
-    def _handle_text(self, text: str, source: str, language: Optional[str] = None) -> None:
+    def _handle_text(
+        self,
+        text: str,
+        source: str,
+        language: Optional[str] = None,
+        capture_ms: float = 0.0,
+        stt_ms: float = 0.0,
+        decode_count: int = 0,
+    ) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             return
@@ -613,7 +646,14 @@ class KernelSounder:
             self.gui.emit("status", text="Still working on the previous command.")
             return
         try:
-            self._process(cleaned, source, language=language)
+            self._process(
+                cleaned,
+                source,
+                language=language,
+                capture_ms=capture_ms,
+                stt_ms=stt_ms,
+                decode_count=decode_count,
+            )
         except Exception as exc:
             logging.exception("Command pipeline failed")
             self.gui.emit("validation", state=ValidationState.ERROR.value, reason=str(exc), action="")
@@ -623,19 +663,39 @@ class KernelSounder:
         finally:
             self._busy.release()
 
-    def _process(self, text: str, source: str, language: Optional[str] = None) -> None:
+    def _process(
+        self,
+        text: str,
+        source: str,
+        language: Optional[str] = None,
+        capture_ms: float = 0.0,
+        stt_ms: float = 0.0,
+        decode_count: int = 0,
+    ) -> None:
+        total_t0 = time.monotonic()
         self.gui.emit("heard", text=text)
         if language:
             self.gui.emit("status", text=f"language={language}")
         if source != "gui":
             lang_note = f" [{language}]" if language else ""
             self._ui("thinking", f"“{text}”{lang_note}", "info")
+        nlu_t0 = time.monotonic()
         commands = parse_commands(text, language=language)
+        nlu_ms = (time.monotonic() - nlu_t0) * 1000.0
         parsed = commands[0]
         slots = ", ".join(f"{k}={v}" for k, v in parsed.slots.items())
         self.gui.emit("intent", intent=parsed.intent.value, confidence=parsed.confidence, slots=slots)
         logging.info("Heard [%s]: %s -> %s %s %.2f lang=%s", source, text, parsed.intent.value,
                      parsed.slots, parsed.confidence, parsed.language)
+        # Stash timings for the execute path / early returns.
+        self._timing = {
+            "capture_ms": capture_ms,
+            "stt_ms": stt_ms,
+            "nlu_ms": nlu_ms,
+            "decode_count": decode_count,
+            "t0": total_t0,
+            "text": text,
+        }
 
         if self._pending is not None and time.monotonic() - self._pending_at > CONFIRM_TIMEOUT_SEC:
             self._clear_pending("The pending delete expired.")
@@ -691,6 +751,7 @@ class KernelSounder:
 
             if parsed.intent == Intent.SET_LANGUAGE:
                 mode = parsed.slots.get("language") or "auto"
+                self._log_timing(0.0)
                 self.set_speech_language(mode, announce=True)
                 return
 
@@ -700,6 +761,7 @@ class KernelSounder:
                               action="(refused by the safety guard)")
                 self._log(f"SECURITY refused {text!r}: {reason}", "bad")
                 logging.warning("Security refusal: %r -> %s", text, reason)
+                self._log_timing(0.0)
                 self._ui("result", f"Refused: {reason}", "bad")
                 self.tts.speak(reason)
                 return
@@ -731,6 +793,7 @@ class KernelSounder:
                     action="(blocked — raw voice is never a command)",
                 )
                 self._log(f"Unmapped: {text!r}", "warn")
+                self._log_timing(0.0)
                 self._ui("result", f"“{text}” is not a command I know.", "bad")
                 self.tts.speak(fb)
                 return
@@ -741,6 +804,7 @@ class KernelSounder:
             if result.state in (ValidationState.BLOCKED, ValidationState.ERROR):
                 label = "BLOCKED" if result.state == ValidationState.BLOCKED else "ERROR"
                 self._log(f"{label} {parsed.intent.value}: {result.reason}", "bad")
+                self._log_timing(0.0)
                 self._ui("result", f"Blocked: {result.reason}", "bad")
                 self.tts.speak(result.reason)
                 return
@@ -751,6 +815,7 @@ class KernelSounder:
                 target = result.resolved_path.name if result.resolved_path else "that item"
                 self.gui.emit("confirm_ready", ready=True)
                 self._log(f"PENDING DELETE {target}", "warn")
+                self._log_timing(0.0)
                 self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
                 self.tts.speak(f"Delete {target}? Say confirm or cancel.")
                 if self.mic is not None:
@@ -787,8 +852,29 @@ class KernelSounder:
         self.gui.emit("validation", state="IDLE", reason=message, action="(not executed)")
         self._ui("result", message, "warn")
 
+    def _log_timing(self, action_ms: float = 0.0) -> None:
+        t = self._timing or {}
+        capture_ms = float(t.get("capture_ms", 0.0))
+        stt_ms = float(t.get("stt_ms", 0.0))
+        nlu_ms = float(t.get("nlu_ms", 0.0))
+        total = capture_ms + stt_ms + nlu_ms + action_ms
+        logging.info(
+            "TIMING cmd capture=%.0fms stt=%.0fms nlu=%.0fms action=%.0fms total=%.0fms "
+            "decodes=%s text=%r",
+            capture_ms,
+            stt_ms,
+            nlu_ms,
+            action_ms,
+            total,
+            t.get("decode_count", 0),
+            t.get("text", ""),
+        )
+
     def _run_validated(self, parsed: ParsedCommand, result: ValidationResult) -> None:
+        action_t0 = time.monotonic()
         outcome: ExecutionResult = execute(parsed, result)
+        action_ms = (time.monotonic() - action_t0) * 1000.0
+        self._log_timing(action_ms)
         tag = "ok" if outcome.ok else "bad"
         self._log(f"{parsed.intent.value}  |  {outcome.display_command}\n{outcome.details}", tag)
         self.gui.emit("status", text=outcome.spoken if outcome.ok else f"Failed: {outcome.spoken}")
@@ -802,6 +888,9 @@ class KernelSounder:
 
     def _monitor_loop(self) -> None:
         psutil.cpu_percent(interval=None)
+        proc = psutil.Process()
+        proc.cpu_percent(interval=None)
+        self._idle_stats_at = time.monotonic()
         while not self._stop.is_set():
             if self.gui.dashboard_visible:
                 try:
@@ -818,6 +907,22 @@ class KernelSounder:
                     )
                 except Exception as exc:
                     logging.warning("Monitor error: %s", exc)
+            now = time.monotonic()
+            if now - self._idle_stats_at >= float(IDLE_STATS_SEC):
+                self._idle_stats_at = now
+                try:
+                    rss_mb = proc.memory_info().rss / (1024 * 1024)
+                    # Process CPU over the last IDLE_STATS window (non-blocking sample).
+                    pcpu = proc.cpu_percent(interval=None)
+                    logging.info(
+                        "IDLE cpu=%.1f%% rss=%.0fMB state=%s dashboard=%s",
+                        pcpu,
+                        rss_mb,
+                        self._state,
+                        self.gui.dashboard_visible,
+                    )
+                except Exception as exc:
+                    logging.warning("Idle stats error: %s", exc)
             self._stop.wait(MONITOR_INTERVAL_SEC)
 
     def _trigger_loop(self) -> None:

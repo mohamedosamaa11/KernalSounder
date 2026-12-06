@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 import psutil
 
+from config import TRIGGER_PROCESS_CACHE_SEC
 from nlp_engine import parse_command
 from security import ParsedCommand, ValidationResult, ValidationState, validate
 
@@ -116,17 +117,27 @@ class TriggerEngine:
     ) -> None:
         self.path = path
         self._clock = clock or time.time
-        self._process_names = process_names or self._default_process_names
+        self._process_names_fn = process_names
         self.enabled = False
         self.triggers: List[Trigger] = []
         self._last_fired: Dict[str, float] = {}
         self._time_fired_day: Dict[str, str] = {}  # id -> YYYY-MM-DD
         self._folder_seen: Dict[str, Dict[str, float]] = {}  # trigger_id -> {path: mtime}
         self._app_was_running: Dict[str, bool] = {}
+        self._proc_cache: Optional[Set[str]] = None
+        self._proc_cache_at: float = 0.0
         self.load_error: str = ""
 
-    @staticmethod
-    def _default_process_names() -> Set[str]:
+    def _process_names(self) -> Set[str]:
+        """Cached process-name snapshot (10 s). Custom injectors bypass the cache."""
+        if self._process_names_fn is not None:
+            return self._process_names_fn()
+        now = self._clock()
+        if (
+            self._proc_cache is not None
+            and (now - self._proc_cache_at) < float(TRIGGER_PROCESS_CACHE_SEC)
+        ):
+            return self._proc_cache
         names: Set[str] = set()
         for proc in psutil.process_iter(["name"]):
             try:
@@ -135,7 +146,12 @@ class TriggerEngine:
                     names.add(name.lower())
             except (psutil.Error, TypeError):
                 continue
+        self._proc_cache = names
+        self._proc_cache_at = now
         return names
+
+    def _has_app_triggers(self) -> bool:
+        return any(t.enabled and t.type == "app" for t in self.triggers)
 
     @staticmethod
     def read_entries(path: Path) -> List[dict]:
@@ -268,13 +284,14 @@ class TriggerEngine:
         """Record current folder contents and app states so boot does not fire."""
         self._folder_seen = {}
         self._app_was_running = {}
+        names = self._process_names() if self._has_app_triggers() else set()
         for trig in self.triggers:
             if not trig.enabled:
                 continue
             if trig.type == "folder":
                 self._folder_seen[trig.id] = self._scan_folder(trig)
             elif trig.type == "app":
-                self._app_was_running[trig.id] = self._app_running(trig.process)
+                self._app_was_running[trig.id] = self._app_running(trig.process, names)
 
     def _scan_folder(self, trig: Trigger) -> Dict[str, float]:
         found: Dict[str, float] = {}
@@ -294,10 +311,11 @@ class TriggerEngine:
             _LOG.warning("Trigger %s scan failed: %s", trig.id, exc)
         return found
 
-    def _app_running(self, process: str) -> bool:
+    def _app_running(self, process: str, names: Optional[Set[str]] = None) -> bool:
         needle = process.lower().strip()
         bare = needle[:-4] if needle.endswith(".exe") else needle
-        names = self._process_names()
+        if names is None:
+            names = self._process_names()
         for name in names:
             n = name.lower()
             if n == needle or n == bare or n.startswith(bare + ".") or Path(n).stem == bare:
@@ -318,6 +336,8 @@ class TriggerEngine:
         if not self.enabled:
             return []
         now = self._clock() if now is None else now
+        # One process_iter per poll tick, and only when an app trigger is armed.
+        app_names = self._process_names() if self._has_app_triggers() else None
         fired: List[Trigger] = []
         for trig in self.triggers:
             if not trig.enabled:
@@ -330,7 +350,7 @@ class TriggerEngine:
             elif trig.type == "time":
                 hit = self._poll_time(trig, now)
             elif trig.type == "app":
-                hit = self._poll_app(trig)
+                hit = self._poll_app(trig, app_names or set())
             if hit:
                 self._mark_fired(trig, now)
                 fired.append(trig)
@@ -372,8 +392,8 @@ class TriggerEngine:
         self._time_fired_day[trig.id] = day_key
         return True
 
-    def _poll_app(self, trig: Trigger) -> bool:
-        running = self._app_running(trig.process)
+    def _poll_app(self, trig: Trigger, names: Set[str]) -> bool:
+        running = self._app_running(trig.process, names)
         was = self._app_was_running.get(trig.id, running)
         self._app_was_running[trig.id] = running
         if trig.event == "opened":

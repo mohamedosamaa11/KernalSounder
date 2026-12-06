@@ -61,8 +61,8 @@ loaded because only raw audio is transcribed.
 | Piece | Working set | CPU |
 | --- | --- | --- |
 | Wake word (3 small ONNX models + MLP head) | ~15 MB | ~1.6 ms per 80 ms of audio (~2 % of one core) |
-| Whisper tiny.en int8 | ~80 MB | 0.33 s per command with 4 threads, ~0.4 s with 2 (this laptop) |
-| Tk overlay | few MB | 0 when idle (animation runs only while open) |
+| Whisper multilingual `base` int8 (lazy in auto) | ~140 MB | one detect decode by default; optional second AR pass only when mid-confidence |
+| Tk overlay / dashboard mascot | few MB | overlay animates only while open; mascot ~1 fps and pauses when unfocused |
 
 ## Commands
 
@@ -141,12 +141,15 @@ python kernal_sounder.py --install-autostart      # --remove-autostart to undo
 | `--collect-negatives` | save every trigger the Whisper check rejects to `models/custom/<name>_samples/negative/` so the next `train` learns your room |
 | `--no-verify` | skip the Whisper double-check of the wake word |
 | `--wake-model hey_jarvis_v0.1.onnx --wake-phrase "Hey Jarvis"` | use another wake word |
-| `--whisper-model base.en` | more accurate, ~2x slower |
+| `--whisper-model base` | multilingual model for auto/ar (default); `base.en` only for locked English |
 | `--stt google` | old cloud recognizer (needs internet) |
-| `KS_STT_LANGUAGE=auto` / `--language auto\|en\|ar` | speech mode: `auto` dual router, locked `en`, or locked `ar` (voice: “switch to arabic/english”, “حول للعربي/للانجليزي”; dashboard EN/AR/Auto) |
-| `KS_WHISPER_MODEL_EN=base.en` | English STT leg (default `base.en`; use `small.en` for max accuracy) |
-| `KS_WHISPER_MODEL=base` | Arabic STT leg (default multilingual `base`; optional Egyptian: `moeshawky/faster-whisper-small-egyptian-arabic`) |
-| `KS_WHISPER_BEAM=5` | beam search width (higher = more accurate, slower) |
+| `KS_STT_LANGUAGE=auto` / `--language auto\|en\|ar` | speech mode: `auto` single-detect router, locked `en`, or locked `ar` (voice: “switch to arabic/english”, “حول للعربي/للانجليزي”; dashboard EN/AR/Auto) |
+| `KS_WHISPER_MODEL=base` | multilingual STT (default for auto/ar; optional Egyptian: `moeshawky/faster-whisper-small-egyptian-arabic`) |
+| `KS_WHISPER_MODEL_EN=base.en` | used only when language is locked to `en` |
+| `KS_WHISPER_BEAM=1` | beam width (default **1** for weak VMs; raise to 5 on a strong PC for accuracy) |
+| `KS_WHISPER_BEST_OF=1` | best-of candidates (default 1; raise with beam on a strong PC) |
+| `KS_CAPTURE_MAX=6` / `KS_CAPTURE_END_SILENCE=0.7` | short capture window defaults; raise for longer commands |
+| `KS_STT_LANG_MIN_PROB=0.45` / `KS_STT_LANG_HIGH_PROB=0.80` | below low → ask to repeat; AR between low/high → second decode |
 | `KS_STT=whisper` | STT backend (`whisper` offline default, or `google`) |
 | `--mic 3`, `--list-mics` | choose the input device |
 | `--mute` | no spoken replies |
@@ -154,7 +157,9 @@ python kernal_sounder.py --install-autostart      # --remove-autostart to undo
 | `KS_TRIGGER_POLL=3` | trigger poll interval in seconds (default 3) |
 | `KS_VOICE=Mark` | reply voice. Windows: Zira (default) / Mark / David, newer OneCore voices first. Linux: `mb-us1` (MBROLA, default) or any espeak voice |
 
-Arabic input (Egyptian + MSA phrases) works in `KS_STT_LANGUAGE=auto` (dual router) or `ar`. The wake word and TTS stay English in this build; only recognition, normalization, and NLU understand Arabic.
+Arabic input (Egyptian + MSA phrases) works in `KS_STT_LANGUAGE=auto` (single multilingual detect + optional mid-confidence AR refine) or `ar`. Auto mode does **not** load a separate English model — one multilingual `base` handles both, loaded lazily on the first utterance. The wake word and TTS stay English in this build; only recognition, normalization, and NLU understand Arabic.
+
+**Weak-machine trade-off:** defaults favour CPU (`beam=1`, `best_of=1`, short capture, 1 fps mascot). On a strong PC set `KS_WHISPER_BEAM=5`, `KS_WHISPER_BEST_OF=5`, and longer `KS_CAPTURE_MAX` for better accuracy. On a VM without AVX, CTranslate2 still runs but Whisper stays relatively slow — that floor is irreducible without a smaller model (`tiny`) or a host with AVX.
 
 ## Local triggers (`triggers.json`)
 

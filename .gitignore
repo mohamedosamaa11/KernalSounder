@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 kernal_sounder.log
+bench_*.json
 models/openwakeword/
 models/whisper/
 models/piper/
