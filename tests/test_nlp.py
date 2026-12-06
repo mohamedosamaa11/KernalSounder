@@ -58,6 +58,8 @@ class ParseCommandTests(unittest.TestCase):
     def test_windows_apps(self):
         self.check("open notepad", Intent.OPEN_APP, app="notepad")
         self.check("open calculator", Intent.OPEN_APP, app="calculator")
+        self.check("open excel", Intent.OPEN_APP, app="excel")
+        self.check("open discord", Intent.OPEN_APP, app="discord")
 
     def test_bare_words(self):
         self.check("videos", Intent.OPEN_APP)

@@ -75,8 +75,12 @@ ALIASES = {
     "task manager": "task manager",
     "word": "word",
     "excel": "excel",
+    "اكسل": "excel",
+    "اكسيل": "excel",
     "powerpoint": "powerpoint",
     "whatsapp": "whatsapp",
+    "discord": "discord",
+    "ديسكورد": "discord",
 }
 
 

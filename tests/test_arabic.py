@@ -36,9 +36,14 @@ class ArabicParseTests(unittest.TestCase):
         ("افتح جوجل", Intent.OPEN_APP, {"app": "جوجل"}),
         ("افتح google", Intent.OPEN_APP, {"app": "google"}),
         ("افتح chrome", Intent.OPEN_APP, {"app": "chrome"}),
+        ("افتح اكسل", Intent.OPEN_APP, {"app": "اكسل"}),
+        ("افتح اكسيل", Intent.OPEN_APP, {"app": "اكسل"}),
+        ("افتح ديسكورد", Intent.OPEN_APP, {"app": "ديسكورد"}),
         ("شغل التيرمينال", Intent.OPEN_APP, {}),
         ("اقفل كروم", Intent.CLOSE_APP, {}),
         ("قفل فايرفوكس", Intent.CLOSE_APP, {}),
+        ("اقفل اكسل", Intent.CLOSE_APP, {}),
+        ("اقفل ديسكورد", Intent.CLOSE_APP, {}),
         ("وريني الملفات", Intent.LIST_FILES, {}),
         ("الملفات", Intent.LIST_FILES, {}),
         ("ايه اللي عندي", Intent.LIST_FILES, {}),
@@ -87,6 +92,22 @@ class ArabicCodeSwitchTests(unittest.TestCase):
             result = validate(parsed)
             self.assertEqual(result.state, ValidationState.SAFE, f"{text}: {result.reason}")
             self.assertEqual(result.app_id, "chrome", text)
+
+    def test_open_excel_and_discord_arabic(self):
+        cases = (
+            ("افتح اكسل", "excel"),
+            ("افتح اكسيل", "excel"),
+            ("open excel", "excel"),
+            ("افتح ديسكورد", "discord"),
+            ("open discord", "discord"),
+        )
+        for text, app_id in cases:
+            lang = "ar" if any("\u0600" <= ch <= "\u06ff" for ch in text) else "en"
+            parsed = parse_command(text, language=lang)
+            self.assertEqual(parsed.intent, Intent.OPEN_APP, text)
+            result = validate(parsed)
+            self.assertEqual(result.state, ValidationState.SAFE, f"{text}: {result.reason}")
+            self.assertEqual(result.app_id, app_id, text)
 
     def test_close_google_is_not_open(self):
         for text in ("اقفل جوجل", "اقفل google", "قفل كروم", "سد المتصفح", "close google"):

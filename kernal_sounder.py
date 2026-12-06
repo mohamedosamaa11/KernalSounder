@@ -57,6 +57,7 @@ from config import (
     WAKE_ENERGY_MIN,
     WAKE_MODEL,
     WAKE_PHRASE,
+    WAKE_SPEECH_GATE_SEC,
     WAKE_STRIDE,
     WAKE_THRESHOLD,
     WAKE_VERIFY,
@@ -197,11 +198,11 @@ class KernelSounder:
         self.gui_show_dashboard()
 
         def _reload() -> None:
-            if not self._triggers_on:
-                raise RuntimeError("Triggers are disabled (--no-triggers / KS_TRIGGERS=0).")
+            # Saving from Automations always arms triggers for this session.
+            self._triggers_on = True
             count = self.triggers.load(TRIGGERS_FILE)
             self._start_trigger_thread()
-            self._log(f"Triggers reloaded: {count}", "ok")
+            self._log(f"Triggers reloaded: {count} (app triggers on)", "ok")
             logging.info("Triggers reloaded: %d from %s", count, TRIGGERS_FILE)
 
         from triggers_ui import TriggersManager
@@ -507,26 +508,33 @@ class KernelSounder:
             if energy < WAKE_ENERGY_MIN:
                 silent_chunks += 1
                 voiced.append(False)
-                if silent_chunks == 10:
+                if silent_chunks == 12:
                     wake.reset()
                 continue
             silent_chunks = 0
+            # Always feed every chunk — openWakeWord is a streaming pipeline.
+            # WAKE_STRIDE only throttles the threshold check, never drops audio.
+            score = wake.process(chunk)
             wake_ticks = getattr(self, "_wake_ticks", 0) + 1
             self._wake_ticks = wake_ticks
-            # Every Nth voiced frame only — keeps features alive, halves ONNX cost.
-            if (wake_ticks % WAKE_STRIDE) != 0:
-                voiced.append(True)
-                continue
-            score = wake.process(chunk)
+            self._wake_peak = max(float(getattr(self, "_wake_peak", 0.0)), float(score))
             voiced.append(self.speech_gate.is_voiced(chunk))
+            if (wake_ticks % WAKE_STRIDE) != 0:
+                continue
+            score = float(getattr(self, "_wake_peak", score))
+            self._wake_peak = 0.0
             now = time.monotonic()
+            if score >= max(0.25, wake.threshold - 0.20) and score < wake.threshold:
+                if now - getattr(self, "_wake_near_log", 0.0) > 1.0:
+                    self._wake_near_log = now
+                    logging.info("Wake near-miss %.3f (need %.3f)", score, wake.threshold)
             if score >= wake.threshold and now - last_wake > WAKE_COOLDOWN_SEC:
                 last_wake = now
                 wake.reset()
                 speech_sec = sum(voiced) * CHUNK_SAMPLES / SAMPLE_RATE
-                if speech_sec < 0.45:
+                if speech_sec < WAKE_SPEECH_GATE_SEC:
                     self.gate_rejects += 1
-                    logging.debug("Wake %.3f ignored: only %.2fs of speech", score, speech_sec)
+                    logging.info("Wake %.3f ignored: only %.2fs of speech", score, speech_sec)
                     continue
                 if self.args.verify:
                     ok, heard = self.stt.verify_keyword(np.concatenate(list(recent)), self.args.wake_phrase,

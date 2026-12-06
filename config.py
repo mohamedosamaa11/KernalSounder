@@ -61,10 +61,14 @@ WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", False)
 WAKE_VERIFY_SEC = 1.8
 WAKE_COOLDOWN_SEC = 1.5
 # Skip ONNX wake inference while the mic is quiet (biggest idle-CPU win).
-WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.022 if IS_LINUX else 0.028)
-# Run wake ONNX only every Nth voiced chunk (2 = every 160 ms).
-# Linux VMs: stride 1 so "Hey Nova" is caught sooner on a contended CPU.
-WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 1 if IS_LINUX else 2)))
+# Keep this low — a high gate makes soft "Hey Nova" invisible.
+WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.012)
+# Must stay 1: openWakeWord is streaming — dropping chunks breaks detection.
+WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 1)))
+# Live speech gate after a wake score hits (seconds of voiced audio in the window).
+WAKE_SPEECH_GATE_SEC = _env_float("KS_WAKE_SPEECH_GATE", 0.25)
+# Soft ceiling for personalized wake models (higher = "dead" wake in real rooms).
+WAKE_PERSONAL_MAX_THRESHOLD = _env_float("KS_WAKE_PERSONAL_MAX", 0.55)
 OWW_DIR = MODELS_DIR / "openwakeword"
 OWW_FEATURE_MODELS = ("melspectrogram.onnx", "embedding_model.onnx")
 OWW_RELEASE_URL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/"
@@ -152,7 +156,7 @@ STT_VOCAB_PROMPT = (
     "create folder called projects. rename old.txt to new.txt. "
     "delete file report.txt. open browser. open google. open chrome. "
     "close google. close chrome. close browser. open firefox. "
-    "open terminal. open notepad. open calculator. "
+    "open terminal. open notepad. open calculator. open excel. open discord. "
     "show processes. show cpu, ram and disk usage. "
     "help. confirm. cancel. switch to arabic. switch to english. auto language."
 )
@@ -162,6 +166,7 @@ STT_VOCAB_PROMPT_AR = (
     "اوامر صوتية: اقفل جوجل. افتح جوجل. اقفل google. افتح google. "
     "اقفل كروم. افتح كروم. اقفل chrome. افتح chrome. "
     "اقفل المتصفح. افتح المتصفح. اقفل فايرفوكس. افتح فايرفوكس. "
+    "افتح اكسل. اقفل اكسل. افتح اكسيل. افتح ديسكورد. اقفل ديسكورد. "
     "اعرض الملفات. اعمل ملف اسمه notes.txt. امسح ملف report.txt. "
     "افتح التيرمينال. افتح المفكرة. اقفل المفكرة. "
     "وريني العمليات. وريني الرام. مساعدة. ايوه. الغي. "
@@ -192,11 +197,12 @@ MASCOT_ANIM = _env_bool("KS_MASCOT_ANIM", not IS_LINUX)
 LAZY_APP_CATALOG = _env_bool("KS_LAZY_APPS", True)
 
 # --- Local triggers (folder / time / app) ------------------------------------
-TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", not IS_LINUX)
-TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 15.0 if IS_LINUX else 8.0)
+# On by default everywhere so Automations the user adds actually fire.
+TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", True)
+TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 12.0 if IS_LINUX else 5.0)
 TRIGGERS_FILE = BASE_DIR / "triggers.json"
-# App triggers need process scans — off by default on weak PCs (folder/time stay on).
-TRIGGER_APP_ENABLED = _env_bool("KS_TRIGGER_APP", False)
+# App opened/closed triggers — on by default (set KS_TRIGGER_APP=0 to save CPU).
+TRIGGER_APP_ENABLED = _env_bool("KS_TRIGGER_APP", True)
 
 # --- Resource guards ----------------------------------------------------------
 PROCESS_LIST_LIMIT = 18
@@ -259,6 +265,10 @@ SPOKEN_APP_MAP = {
     "images": "images",
     "eog": "images",
     "paint": "paint",
+    "excel": "excel",
+    "microsoft excel": "excel",
+    "ms excel": "excel",
+    "discord": "discord",
     # Arabic aliases (Egyptian + MSA). Matched after normalize_arabic.
     "فولدر": "files",
     "الفولدر": "files",
@@ -289,6 +299,10 @@ SPOKEN_APP_MAP = {
     "فيديوهات": "videos",
     "الفيديوهات": "videos",
     "مشغل فيديو": "videos",
+    "اكسل": "excel",
+    "إكسل": "excel",
+    "مايكروسوفت اكسل": "excel",
+    "ديسكورد": "discord",
 }
 
 # The security whitelist: nothing outside this table can ever be launched.
@@ -309,6 +323,8 @@ FRIENDLY_APP_NAMES = {
     "pdf": "the document reader",
     "images": "the image viewer",
     "paint": "Paint",
+    "excel": "Excel",
+    "discord": "Discord",
 }
 
 # Executables tried in order. "uri:" entries are opened through the desktop shell.
@@ -328,6 +344,8 @@ APP_LAUNCH = {
         "pdf": ["evince", "okular", "atril"],
         "images": ["eog", "gpicview", "gwenview", "eom"],
         "paint": ["pinta", "kolourpaint"],
+        "excel": ["libreoffice", "localc", "gnumeric"],
+        "discord": ["discord"],
     },
     "windows": {
         "browser": ["msedge.exe", "chrome.exe", "firefox.exe"],
@@ -344,6 +362,8 @@ APP_LAUNCH = {
         "pdf": ["AcroRd32.exe", "Acrobat.exe", "msedge.exe"],
         "images": ["uri:ms-photos:", "mspaint.exe"],
         "paint": ["mspaint.exe"],
+        "excel": ["EXCEL.EXE"],
+        "discord": ["Discord.exe"],
     },
 }
 
@@ -367,6 +387,8 @@ APP_PROCESS_NAMES = {
         "pdf": ["evince", "okular", "atril"],
         "images": ["eog", "gpicview", "gwenview", "eom"],
         "paint": ["pinta", "kolourpaint"],
+        "excel": ["soffice", "libreoffice", "localc"],
+        "discord": ["discord"],
     },
     "windows": {
         "browser": ["msedge.exe", "chrome.exe", "firefox.exe"],
@@ -383,6 +405,8 @@ APP_PROCESS_NAMES = {
         "pdf": ["AcroRd32.exe", "Acrobat.exe"],
         "images": ["Photos.exe", "Microsoft.Photos.exe"],
         "paint": ["mspaint.exe"],
+        "excel": ["EXCEL.EXE"],
+        "discord": ["Discord.exe"],
     },
 }
 

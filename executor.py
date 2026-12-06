@@ -96,13 +96,42 @@ def _windows_app_path(exe: str) -> Optional[str]:
     return None
 
 
+def _discord_windows_path() -> Optional[str]:
+    """Discord installs under %LOCALAPPDATA%\\Discord\\app-*\\Discord.exe."""
+    root = Path(os.environ.get("LOCALAPPDATA", "")) / "Discord"
+    if not root.is_dir():
+        return None
+    apps = sorted(root.glob("app-*/Discord.exe"), reverse=True)
+    if apps:
+        return str(apps[0])
+    update = root / "Update.exe"
+    return str(update) if update.is_file() else None
+
+
 def _resolve_executable(name: str) -> Optional[str]:
+    expanded = os.path.expandvars(name)
+    if expanded and Path(expanded).is_file():
+        return expanded
     found = shutil.which(name)
     if found:
         return found
     if IS_WINDOWS:
+        if Path(name).name.lower() in {"discord.exe", "discord"}:
+            hit = _discord_windows_path()
+            if hit:
+                return hit
         return _windows_app_path(name)
     return None
+
+
+def _launch_argv(exe: str, extra_args: List[str], app_id: str) -> List[str]:
+    """Build argv; Discord's Update.exe needs --processStart."""
+    argv = [exe, *extra_args]
+    if app_id == "discord" and Path(exe).name.lower() == "update.exe":
+        argv = [exe, "--processStart", "Discord.exe"]
+    if app_id == "excel" and Path(exe).name.lower() in {"libreoffice", "soffice"}:
+        argv = [exe, "--calc"]
+    return argv
 
 
 def _launch(app_id: str) -> Optional[str]:
@@ -122,7 +151,7 @@ def _launch(app_id: str) -> Optional[str]:
             exe = _resolve_executable(candidate)
             if not exe:
                 continue
-            argv = [exe, *extra_args]
+            argv = _launch_argv(exe, extra_args, app_id)
         console_app = IS_WINDOWS and Path(argv[0]).name.lower() in {"powershell.exe", "cmd.exe"}
         kwargs = dict(
             stdin=subprocess.DEVNULL,

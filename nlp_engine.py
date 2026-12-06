@@ -40,6 +40,13 @@ _SPOKEN_REPLACEMENTS = (
     (" sub folder ", " folder "),
     (" حوحل ", " جوجل "),
     (" جوگل ", " جوجل "),
+    # ASR spellings → canonical keys that exist in SPOKEN_APP_MAP.
+    (" اكسيل ", " اكسل "),
+    (" إكسيل ", " اكسل "),
+    (" إكسل ", " اكسل "),
+    (" مايكروسوفت اكسيل ", " مايكروسوفت اكسل "),
+    (" ديس كورد ", " ديسكورد "),
+    (" ديسكود ", " ديسكورد "),
 )
 
 # Longest phrases first so "could you please" wins over "could you".
@@ -880,9 +887,16 @@ def strip_fillers(text: str) -> str:
 
 def match_spoken_app(text: str) -> Optional[str]:
     """Return the longest generic app phrase found in spoken text."""
+    from arabic import normalize_arabic
+
     blob = f" {normalize_speech(text)} "
     for key in _APP_KEYS:
-        nk = normalize_speech(key)
+        # Do NOT run normalize_speech(key): spoken replacements can collapse
+        # aliases (اكسيل→اكسل) and make the longer key falsely match.
+        if has_arabic(key):
+            nk = normalize_arabic(key).strip()
+        else:
+            nk = re.sub(r"\s+", " ", key.lower()).strip()
         if not nk:
             continue
         if f" {nk} " in blob or blob.strip() == nk:
