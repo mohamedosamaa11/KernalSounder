@@ -55,11 +55,15 @@ WAKE_ENABLED = _env_bool("KS_WAKE", True)
 WAKE_MODEL = _env("KS_WAKE_MODEL", "hey_nova.npz")
 WAKE_PHRASE = _env("KS_WAKE_PHRASE", "Hey Nova")
 WAKE_THRESHOLD = _env_float("KS_WAKE_THRESHOLD", 0.5)
-# Second stage: when the wake model fires, Whisper re-checks the last 1.8 s of
-# audio for the wake word. Kills false triggers for ~0.4 s of CPU per trigger.
-WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", True)
+# Second stage: Whisper re-check of the wake word. Off by default on weak PCs —
+# it loads STT and burns a core. Set KS_WAKE_VERIFY=1 on a stronger machine.
+WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", False)
 WAKE_VERIFY_SEC = 1.8
 WAKE_COOLDOWN_SEC = 1.5
+# Skip ONNX wake inference while the mic is quiet (biggest idle-CPU win).
+WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.028)
+# Run wake ONNX only every Nth voiced chunk (2 = every 160 ms).
+WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 2)))
 OWW_DIR = MODELS_DIR / "openwakeword"
 OWW_FEATURE_MODELS = ("melspectrogram.onnx", "embedding_model.onnx")
 OWW_RELEASE_URL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/"
@@ -110,18 +114,20 @@ if STT_LANGUAGE not in {"auto", "en", "ar"}:
     STT_LANGUAGE = "auto"
 # Multilingual model handles both EN and AR in auto mode (no separate EN leg).
 # Optional Egyptian: KS_WHISPER_MODEL=moeshawky/faster-whisper-small-egyptian-arabic
-WHISPER_MODEL_EN = _env("KS_WHISPER_MODEL_EN", "base.en")
+# tiny/tiny.en are the weak-PC defaults. Raise to base/base.en via KS_WHISPER_MODEL*.
+WHISPER_MODEL_EN = _env("KS_WHISPER_MODEL_EN", "tiny.en")
 _WHISPER_MODEL_ENV = _env("KS_WHISPER_MODEL", "")
-_WHISPER_MULTI_DEFAULT = "base"
+_WHISPER_MULTI_DEFAULT = "tiny"
 if _WHISPER_MODEL_ENV:
     WHISPER_MODEL = _WHISPER_MODEL_ENV
 elif STT_LANGUAGE == "en":
     WHISPER_MODEL = WHISPER_MODEL_EN
 else:
     WHISPER_MODEL = _WHISPER_MULTI_DEFAULT
-WHISPER_MODEL_AR_FALLBACK = _env("KS_WHISPER_MODEL_FALLBACK", "base")
+WHISPER_MODEL_AR_FALLBACK = _env("KS_WHISPER_MODEL_FALLBACK", "tiny")
 WHISPER_COMPUTE_TYPE = _env("KS_WHISPER_COMPUTE", "int8")
-WHISPER_THREADS = max(1, min(2, os.cpu_count() or 2))
+# One thread — dual threads fight on weak VMs without AVX.
+WHISPER_THREADS = max(1, int(_env_float("KS_WHISPER_THREADS", 1)))
 # Weak-machine defaults: greedy decode. Raise KS_WHISPER_BEAM / BEST_OF on a strong PC.
 WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 1))
 WHISPER_BEST_OF = int(_env_float("KS_WHISPER_BEST_OF", 1))
@@ -131,11 +137,11 @@ STT_NETWORK_ERROR = "Network error. Google speech recognition requires internet.
 STT_LANG_MIN_PROB = _env_float("KS_STT_LANG_MIN_PROB", 0.45)
 STT_LANG_HIGH_PROB = _env_float("KS_STT_LANG_HIGH_PROB", 0.80)
 # Pad short clips so Whisper sees clearer word edges.
-STT_PAD_SEC = _env_float("KS_STT_PAD", 0.15)
+STT_PAD_SEC = _env_float("KS_STT_PAD", 0.08)
 # How often to log idle process CPU / RSS while running.
-IDLE_STATS_SEC = _env_float("KS_IDLE_STATS", 30.0)
+IDLE_STATS_SEC = _env_float("KS_IDLE_STATS", 60.0)
 # Cache psutil process-name scans for app triggers.
-TRIGGER_PROCESS_CACHE_SEC = _env_float("KS_TRIGGER_PROC_CACHE", 10.0)
+TRIGGER_PROCESS_CACHE_SEC = _env_float("KS_TRIGGER_PROC_CACHE", 20.0)
 
 # Biases the recognizer toward the command vocabulary (big accuracy win).
 STT_VOCAB_PROMPT = (
@@ -169,14 +175,18 @@ TTS_VOICE = _env("KS_VOICE", "Zira" if IS_WINDOWS else "mb-us1")
 # --- UI -----------------------------------------------------------------------
 SHOW_IDLE_PILL = _env_bool("KS_IDLE_PILL", True)
 RESULT_LINGER_SEC = 3.5
-GUI_QUEUE_POLL_MS = 60
-MAX_LOG_WIDGET_LINES = 200
-MONITOR_INTERVAL_SEC = 1.5
+GUI_QUEUE_POLL_MS = int(_env_float("KS_GUI_POLL_MS", 200))
+MAX_LOG_WIDGET_LINES = 120
+MONITOR_INTERVAL_SEC = _env_float("KS_MONITOR_INTERVAL", 5.0)
+# Defer scanning installed apps until first open/close (saves startup CPU/RAM).
+LAZY_APP_CATALOG = _env_bool("KS_LAZY_APPS", True)
 
 # --- Local triggers (folder / time / app) ------------------------------------
 TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", True)
-TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 3.0)
+TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 8.0)
 TRIGGERS_FILE = BASE_DIR / "triggers.json"
+# App triggers need process scans — off by default on weak PCs (folder/time stay on).
+TRIGGER_APP_ENABLED = _env_bool("KS_TRIGGER_APP", False)
 
 # --- Resource guards ----------------------------------------------------------
 PROCESS_LIST_LIMIT = 18

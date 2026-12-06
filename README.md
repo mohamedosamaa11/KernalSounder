@@ -159,7 +159,7 @@ python kernal_sounder.py --install-autostart      # --remove-autostart to undo
 
 Arabic input (Egyptian + MSA phrases) works in `KS_STT_LANGUAGE=auto` (single multilingual detect + optional mid-confidence AR refine) or `ar`. Auto mode does **not** load a separate English model — one multilingual `base` handles both, loaded lazily on the first utterance. The wake word and TTS stay English in this build; only recognition, normalization, and NLU understand Arabic.
 
-**Weak-machine trade-off:** defaults favour CPU (`beam=1`, `best_of=1`, short capture, 1 fps mascot). On a strong PC set `KS_WHISPER_BEAM=5`, `KS_WHISPER_BEST_OF=5`, and longer `KS_CAPTURE_MAX` for better accuracy. On a VM without AVX, CTranslate2 still runs but Whisper stays relatively slow — that floor is irreducible without a smaller model (`tiny`) or a host with AVX.
+**Weak-machine defaults:** `tiny` STT, `beam=1`, wake ONNX skipped on silence and every 2nd frame when speaking, Whisper wake-verify **off**, app-list deferred until first open/close, app triggers off (`KS_TRIGGER_APP=1` to enable), mascot only while dashboard is open (~0.5 fps), single-instance lock. Prefer the floating pill (no `--dashboard`) for lowest idle CPU. On a strong PC set `KS_WHISPER_MODEL=base`, `KS_WHISPER_BEAM=5`, and `KS_WAKE_VERIFY=1`.
 
 ## Local triggers (`triggers.json`)
 

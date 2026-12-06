@@ -36,7 +36,7 @@ TONES = {"info": TEXT, "muted": MUTED, "ok": "#6bcf7f", "bad": "#ff6b6b", "warn"
 COMPACT_W, COMPACT_H = 268, 58
 WIDE_W, WIDE_H = 640, 180
 SLOTS = 21
-FRAME_MS = 33
+FRAME_MS = 100  # ~10 fps — enough for the waveform, cheap on weak PCs
 
 
 def _font(size: int, weight: str = "normal"):

@@ -23,6 +23,13 @@ def _windows_startup_dir() -> Path:
 
 
 def _pythonw() -> str:
+    # Prefer the project venv so login-start keeps working even if PATH changes.
+    venv_w = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
+    venv_py = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+    if venv_w.exists():
+        return str(venv_w)
+    if venv_py.exists():
+        return str(venv_py)
     exe = Path(sys.executable)
     candidate = exe.with_name("pythonw.exe")
     return str(candidate if candidate.exists() else exe)

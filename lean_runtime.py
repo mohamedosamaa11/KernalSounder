@@ -19,11 +19,14 @@ _LEAN_ENV = {
     "OPENBLAS_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
     "MKL_DISABLE_FAST_MM": "1",
+    "OMP_NUM_THREADS": "1",
     "CT2_USE_MKL": "0",
+    "CT2_FORCE_CPU_ISA": "GENERIC",  # avoid AVX crashes / thrash on weak VMs
     "OMP_WAIT_POLICY": "PASSIVE",
     "KMP_BLOCKTIME": "0",
     "TOKENIZERS_PARALLELISM": "false",
     "HF_HUB_DISABLE_TELEMETRY": "1",
+    "ORT_DISABLE_THREAD_AFFINITY": "1",
 }
 
 for _key, _value in _LEAN_ENV.items():

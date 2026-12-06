@@ -18,7 +18,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 import psutil
 
-from config import TRIGGER_PROCESS_CACHE_SEC
+from config import TRIGGER_APP_ENABLED, TRIGGER_PROCESS_CACHE_SEC
 from nlp_engine import parse_command
 from security import ParsedCommand, ValidationResult, ValidationState, validate
 
@@ -151,6 +151,8 @@ class TriggerEngine:
         return names
 
     def _has_app_triggers(self) -> bool:
+        if not TRIGGER_APP_ENABLED:
+            return False
         return any(t.enabled and t.type == "app" for t in self.triggers)
 
     @staticmethod
@@ -350,6 +352,8 @@ class TriggerEngine:
             elif trig.type == "time":
                 hit = self._poll_time(trig, now)
             elif trig.type == "app":
+                if not TRIGGER_APP_ENABLED:
+                    continue
                 hit = self._poll_app(trig, app_names or set())
             if hit:
                 self._mark_fired(trig, now)

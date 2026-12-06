@@ -49,10 +49,13 @@ from config import (
     TRIGGER_POLL_SEC,
     TRIGGERS_ENABLED,
     TRIGGERS_FILE,
+    LAZY_APP_CATALOG,
     WAKE_COOLDOWN_SEC,
     WAKE_ENABLED,
+    WAKE_ENERGY_MIN,
     WAKE_MODEL,
     WAKE_PHRASE,
+    WAKE_STRIDE,
     WAKE_THRESHOLD,
     WAKE_VERIFY,
     WAKE_VERIFY_SEC,
@@ -120,6 +123,8 @@ class KernelSounder:
         self._wake_dirty = False
         self._idle_stats_at = 0.0
         self._timing: dict = {}
+        self._apps_ready = False
+        self._wake_ticks = 0
         self.mic: Optional[MicStream] = None
         self.wake = None
         self.wake_aliases: list = []
@@ -325,21 +330,20 @@ class KernelSounder:
                 self.wake = None
                 self._log(f"Wake word unavailable: {exc}", "warn")
                 self.gui.emit("hint", text="Click to talk")
-        try:
-            from app_catalog import CATALOG
-
-            count = CATALOG.refresh()
-            self._log(f"Found {count} installed apps.", "info")
-        except Exception as exc:
-            self._log(f"App catalog unavailable: {exc}", "warn")
+        self._apps_ready = False
+        if LAZY_APP_CATALOG:
+            self._log("App list loads on first open/close (lean mode).", "info")
+        else:
+            self._ensure_app_catalog()
         started = time.monotonic()
         if self.stt.load():
-            try:
-                from app_catalog import CATALOG
+            if self._apps_ready:
+                try:
+                    from app_catalog import CATALOG
 
-                self.stt.set_app_names(CATALOG.allowed_names())
-            except Exception:
-                pass
+                    self.stt.set_app_names(CATALOG.allowed_names())
+                except Exception:
+                    pass
             report = self.stt.load_report()
             logging.info(report)
             print(report, flush=True)
@@ -351,6 +355,22 @@ class KernelSounder:
             self._log(self.stt.last_error, "warn")
         if self.tts.last_error:
             self._log(self.tts.last_error, "warn")
+
+    def _ensure_app_catalog(self) -> None:
+        if self._apps_ready:
+            return
+        try:
+            from app_catalog import CATALOG
+
+            count = CATALOG.refresh()
+            self._apps_ready = True
+            self._log(f"Found {count} installed apps.", "info")
+            try:
+                self.stt.set_app_names(CATALOG.allowed_names())
+            except Exception:
+                pass
+        except Exception as exc:
+            self._log(f"App catalog unavailable: {exc}", "warn")
 
     def toggle_listen(self) -> None:
         if self._state == "capture":
@@ -406,6 +426,7 @@ class KernelSounder:
         window = max(1, int(WAKE_VERIFY_SEC * SAMPLE_RATE / CHUNK_SAMPLES))
         recent: deque = deque(maxlen=window)
         voiced: deque = deque(maxlen=window)
+        silent_chunks = 0
         while not self._stop.is_set():
             chunk = self.mic.read(timeout=0.5)
             if chunk is None:
@@ -438,6 +459,22 @@ class KernelSounder:
             if self._wake_dirty:
                 wake.reset()
                 self._wake_dirty = False
+                silent_chunks = 0
+            # Biggest idle win: do not run ONNX wake models on silence.
+            energy = rms_level(chunk)
+            if energy < WAKE_ENERGY_MIN:
+                silent_chunks += 1
+                voiced.append(False)
+                if silent_chunks == 10:
+                    wake.reset()
+                continue
+            silent_chunks = 0
+            wake_ticks = getattr(self, "_wake_ticks", 0) + 1
+            self._wake_ticks = wake_ticks
+            # Every Nth voiced frame only — keeps features alive, halves ONNX cost.
+            if (wake_ticks % WAKE_STRIDE) != 0:
+                voiced.append(True)
+                continue
             score = wake.process(chunk)
             voiced.append(self.speech_gate.is_voiced(chunk))
             now = time.monotonic()
@@ -798,6 +835,8 @@ class KernelSounder:
                 self.tts.speak(fb)
                 return
 
+            if parsed.intent in (Intent.OPEN_APP, Intent.CLOSE_APP, Intent.LIST_APPS):
+                self._ensure_app_catalog()
             result = validate(parsed)
             self.gui.emit("validation", state=result.state.value, reason=result.reason, action=result.action)
 
@@ -892,6 +931,7 @@ class KernelSounder:
         proc.cpu_percent(interval=None)
         self._idle_stats_at = time.monotonic()
         while not self._stop.is_set():
+            # Metrics only while the dashboard is open — pill-only mode stays quiet.
             if self.gui.dashboard_visible:
                 try:
                     cpu = psutil.cpu_percent(interval=None)
@@ -912,7 +952,6 @@ class KernelSounder:
                 self._idle_stats_at = now
                 try:
                     rss_mb = proc.memory_info().rss / (1024 * 1024)
-                    # Process CPU over the last IDLE_STATS window (non-blocking sample).
                     pcpu = proc.cpu_percent(interval=None)
                     logging.info(
                         "IDLE cpu=%.1f%% rss=%.0fMB state=%s dashboard=%s",
@@ -923,7 +962,8 @@ class KernelSounder:
                     )
                 except Exception as exc:
                     logging.warning("Idle stats error: %s", exc)
-            self._stop.wait(MONITOR_INTERVAL_SEC)
+            wait = MONITOR_INTERVAL_SEC if self.gui.dashboard_visible else max(MONITOR_INTERVAL_SEC, 8.0)
+            self._stop.wait(wait)
 
     def _trigger_loop(self) -> None:
         while not self._stop.is_set():
@@ -1007,6 +1047,45 @@ def _parse_args(argv=None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _acquire_single_instance() -> Optional[object]:
+    """Keep only one KernalSounder process — duplicates pin weak CPUs."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.SetLastError(0)
+            # Request initial ownership so a second process always sees ALREADY_EXISTS.
+            mutex = kernel32.CreateMutexW(None, True, "Local\\KernalSounderSingleton")
+            already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+            if not mutex:
+                return object()
+            if already:
+                kernel32.CloseHandle(mutex)
+                return None
+            return mutex
+        except Exception:
+            return object()
+    lock_path = MODELS_DIR.parent / ".kernal_sounder.lock"
+    try:
+        import fcntl
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()).encode("ascii"))
+        handle.flush()
+        return handle
+    except Exception:
+        return object()
+
+
 def main(argv=None) -> int:
     args = _parse_args(argv)
     if args.list_mics:
@@ -1022,6 +1101,16 @@ def main(argv=None) -> int:
         path = autostart.install() if args.install_autostart else autostart.remove()
         print(("Installed: " if args.install_autostart else "Removed: ") + path)
         return 0
+
+    lock = _acquire_single_instance()
+    if lock is None:
+        message = f"{APP_NAME} is already running."
+        print(message, flush=True)
+        try:
+            logging.info(message)
+        except Exception:
+            pass
+        os._exit(0)
 
     _setup_logging()
     try:

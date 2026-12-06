@@ -132,8 +132,16 @@ class AppTriggerTests(unittest.TestCase):
             clock=self.clock,
             process_names=lambda: set(self.running),
         )
+        # Production defaults disable app triggers for weak PCs; tests force them on.
+        import triggers as triggers_mod
+
+        self._prev_app = triggers_mod.TRIGGER_APP_ENABLED
+        triggers_mod.TRIGGER_APP_ENABLED = True
 
     def tearDown(self) -> None:
+        import triggers as triggers_mod
+
+        triggers_mod.TRIGGER_APP_ENABLED = self._prev_app
         self.tmp.cleanup()
 
     def _load(self):

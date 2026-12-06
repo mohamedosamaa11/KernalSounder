@@ -160,7 +160,9 @@ class KernelSounderGUI:
             self.root.withdraw()
         self.root.protocol("WM_DELETE_WINDOW", self._on_dashboard_close)
         self.root.after(GUI_QUEUE_POLL_MS, self._pump)
-        self._start_bot_anim()
+        # Mascot timer only while the dashboard is actually shown.
+        if self.dashboard_visible:
+            self._start_bot_anim()
 
     def run(self) -> None:
         self.root.mainloop()
@@ -184,6 +186,8 @@ class KernelSounderGUI:
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+        if self._bot_job is None:
+            self._start_bot_anim()
 
     def quit(self) -> None:
         self.root.after(80, self.close)
@@ -191,6 +195,12 @@ class KernelSounderGUI:
     def _on_dashboard_close(self) -> None:
         if self.overlay is not None:
             self.dashboard_visible = False
+            if self._bot_job is not None:
+                try:
+                    self.root.after_cancel(self._bot_job)
+                except tk.TclError:
+                    pass
+                self._bot_job = None
             self.root.withdraw()
             return
         self.quit()
@@ -564,18 +574,20 @@ class KernelSounderGUI:
         c.create_polygon(pts, smooth=True, splinesteps=20, **kw)
 
     def _start_bot_anim(self) -> None:
-        # 1 fps blink; pause entirely when the window is unfocused or hidden.
+        # ~0.5 fps blink; pause entirely when the window is unfocused or hidden.
         def tick() -> None:
             self._bot_job = None
+            if not self.dashboard_visible:
+                return
             focused = False
             try:
-                focused = bool(self.dashboard_visible and self.root.focus_displayof() is not None)
+                focused = bool(self.root.focus_displayof() is not None)
             except tk.TclError:
                 focused = False
             if focused:
                 self._paint_bot()
             try:
-                self._bot_job = self.root.after(1000, tick)
+                self._bot_job = self.root.after(2000, tick)
             except tk.TclError:
                 pass
 
