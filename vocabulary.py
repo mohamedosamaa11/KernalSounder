@@ -43,6 +43,10 @@ def snap_to_vocabulary(name: str, cutoff: float = 0.84) -> str:
     out = []
     for part in parts:
         low = part.lower()
+        # Never snap Arabic script onto Latin vocabulary entries.
+        if re.search(r"[\u0600-\u06FF]", part):
+            out.append(part)
+            continue
         if len(part) >= 3 and part.isalpha():
             if low in lower_map:
                 out.append(lower_map[low])

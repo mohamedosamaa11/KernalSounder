@@ -23,7 +23,8 @@ from config import (
     WORKSPACE,
 )
 
-SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+# Unicode letters/digits (Arabic included); still no leading underscore.
+SAFE_NAME_RE = re.compile(r"^[^\W_][\w.\-]*$", re.UNICODE)
 HIDDEN_OR_SPECIAL = re.compile(r"(^\.|\.\.|[\x00-\x1f])")
 WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
 
@@ -58,6 +59,7 @@ class Intent(str, Enum):
     SHOW_USAGE = "SHOW_USAGE"
     HELP = "HELP"
     LIST_APPS = "LIST_APPS"
+    SET_LANGUAGE = "SET_LANGUAGE"
     CONFIRM = "CONFIRM"
     CANCEL = "CANCEL"
     DANGEROUS = "DANGEROUS"
@@ -70,6 +72,7 @@ class ParsedCommand:
     slots: Dict[str, str] = field(default_factory=dict)
     raw_text: str = ""
     confidence: float = 0.0
+    language: str = "en"
 
 
 @dataclass
@@ -212,6 +215,16 @@ def validate(command: ParsedCommand) -> ValidationResult:
                 state=ValidationState.SAFE,
                 reason="Help only speaks; nothing is executed.",
                 action=f"speak({label})",
+            )
+
+        if intent == Intent.SET_LANGUAGE:
+            lang = (slots.get("language") or "auto").strip().lower()
+            if lang not in {"auto", "en", "ar"}:
+                raise SecurityError("Language must be english, arabic, or auto.")
+            return ValidationResult(
+                state=ValidationState.SAFE,
+                reason="Speech language mode only; nothing is executed on disk.",
+                action=f"set_language({lang})",
             )
 
         if intent == Intent.LIST_FILES:

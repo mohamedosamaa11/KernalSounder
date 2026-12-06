@@ -12,6 +12,7 @@ import difflib
 import re
 from typing import Dict, Optional, Tuple
 
+from arabic import has_arabic, normalize_arabic
 from config import SPOKEN_APP_MAP, WAKE_WORDS_TO_STRIP
 from guard import danger_reason
 from vocabulary import snap_to_vocabulary
@@ -20,11 +21,8 @@ from security import Intent, ParsedCommand
 _WORD_DOT = re.compile(r"\s*\b(dot|period)\b\s*", re.IGNORECASE)
 _SENTENCE_DOT = re.compile(r"\.(?=\s|$)")
 _MULTI_SPACE = re.compile(r"\s+")
-_NON_NAME = re.compile(r"[^A-Za-z0-9._\-]")
-_WAKE_PREFIX = re.compile(
-    r"^(?:(?:" + "|".join(re.escape(w) for w in sorted(WAKE_WORDS_TO_STRIP, key=len, reverse=True))
-    + r")\b[\s,.!]*)+"
-)
+# Unicode letters/digits (incl. Arabic), plus . _ -
+_NON_NAME = re.compile(r"[^\w.\-]", re.UNICODE)
 
 _SPOKEN_REPLACEMENTS = (
     (" under score ", "_"),
@@ -40,6 +38,8 @@ _SPOKEN_REPLACEMENTS = (
     (" r a m ", " ram "),
     (" work space ", " workspace "),
     (" sub folder ", " folder "),
+    (" حوحل ", " جوجل "),
+    (" جوگل ", " جوجل "),
 )
 
 # Longest phrases first so "could you please" wins over "could you".
@@ -88,10 +88,14 @@ FILLER_PHRASES = (
     "real quick",
     "for me please",
     "for me",
-    "thank you",
+        "thank you",
     "thanks",
     "please",
     "kindly",
+    # Arabic (Egyptian / MSA) fillers
+    "لو سمحت",
+    "من فضلك",
+    "ممكن",
 )
 
 FILLER_WORDS = frozenset(
@@ -127,6 +131,14 @@ FILLER_WORDS = frozenset(
         "then",
         "currently",
         "available",
+        # Arabic fillers (normalized forms: ة→ه)
+        "يا",
+        "عايز",
+        "عاوز",
+        "كمان",
+        "دلوقتي",
+        "بقى",
+        "حالا",
     }
 )
 
@@ -176,6 +188,33 @@ INTENT_KEEP_WORDS = frozenset(
         "yes",
         "no",
         "to",
+        # Arabic intent carriers (keep while stripping fillers)
+        "افتح",
+        "افتحلي",
+        "شغل",
+        "هات",
+        "اقفل",
+        "قفل",
+        "سد",
+        "امسح",
+        "احذف",
+        "شيل",
+        "اعمل",
+        "انشئ",
+        "ملف",
+        "ملفات",
+        "الملفات",
+        "فولدر",
+        "مجلد",
+        "غير",
+        "سمي",
+        "وريني",
+        "اعرض",
+        "مساعدة",
+        "الرام",
+        "العمليات",
+        "عايز",
+        "عاوز",
     }
 )
 
@@ -183,6 +222,17 @@ OPEN_VERBS = ("open", "launch", "start", "run", "play", "watch")
 CLOSE_VERBS = ("close", "quit", "kill", "exit")
 CREATE_VERBS = ("create", "make", "new", "touch")
 DELETE_VERBS = ("delete", "remove", "erase", "unlink")
+
+_AR_OPEN_VERBS = ("افتح", "افتحلي", "شغل", "هات")
+_AR_CLOSE_VERBS = ("اقفل", "قفل", "سد")
+_AR_CREATE_VERBS = ("اعمل", "انشئ", "انشاء")
+_AR_DELETE_VERBS = ("امسح", "احذف", "شيل")
+_AR_RENAME_VERBS = ("غير", "سمي")
+_AR_LIST_VERBS = ("وريني", "اعرض")
+_AR_FILE_WORDS = ("ملف", "ملفات", "الملفات", "مستند")
+_AR_FOLDER_WORDS = ("فولدر", "مجلد", "المجلد", "الفولدر", "دليل")
+_AR_USAGE_WORDS = ("الرام", "رام", "المعالج", "الديسك", "ديسك", "استخدام", "حاله", "الجهاز")
+_AR_PROCESS_WORDS = ("العمليات", "عمليات", "البرامج", "شغاله")
 
 INTENT_PHRASES: Dict[Intent, Tuple[str, ...]] = {
     Intent.LIST_FILES: (
@@ -248,8 +298,7 @@ INTENT_PHRASES: Dict[Intent, Tuple[str, ...]] = {
         "start",
         "run application",
         "run app",
-        "play",
-        "watch",
+        # bare "play" / "watch" deleted: unusable alone (no app target)
     ),
     Intent.CLOSE_APP: (
         "close",
@@ -302,6 +351,23 @@ INTENT_PHRASES: Dict[Intent, Tuple[str, ...]] = {
         "how do i use you",
         "what commands",
     ),
+    Intent.SET_LANGUAGE: (
+        "switch to arabic",
+        "arabic mode",
+        "speak arabic",
+        "set language arabic",
+        "switch to english",
+        "english mode",
+        "speak english",
+        "set language english",
+        "auto language",
+        "automatic language",
+        "bilingual mode",
+        "switch to auto",
+        "حول للعربي",
+        "حول للانجليزي",
+        "وضع تلقائي",
+    ),
     Intent.LIST_APPS: (
         "what apps are available",
         "what applications are available",
@@ -342,43 +408,184 @@ INTENT_PHRASES: Dict[Intent, Tuple[str, ...]] = {
     ),
 }
 
+# Egyptian + MSA. Whisper often rewrites Egyptian (فولدر) into MSA (مجلد).
+INTENT_PHRASES_AR: Dict[Intent, Tuple[str, ...]] = {
+    Intent.LIST_FILES: (
+        "الملفات",
+        "وريني الملفات",
+        "ايه اللي عندي",
+        "اعرض الملفات",
+        "عرض الملفات",
+        "قائمة الملفات",
+        "ايه في المجلد",
+        "ايه في الفولدر",
+    ),
+    Intent.CREATE_FILE: (
+        "اعمل ملف",
+        "انشئ ملف",
+        "عايز ملف جديد",
+        "عاوز ملف جديد",
+        "ملف جديد",
+        "انشاء ملف",
+    ),
+    Intent.CREATE_FOLDER: (
+        "اعمل فولدر",
+        "اعمل مجلد",
+        "انشئ مجلد",
+        "انشئ فولدر",
+        "مجلد جديد",
+        "فولدر جديد",
+    ),
+    Intent.RENAME_FILE: (
+        "غير اسم",
+        "سمي",
+        "غير اسم الملف",
+        "اعادة تسمية",
+    ),
+    Intent.DELETE_FILE: (
+        "امسح",
+        "احذف",
+        "شيل",
+        "امسح ملف",
+        "احذف ملف",
+        "شيل ملف",
+        "امسح المجلد",
+        "احذف فولدر",
+    ),
+    Intent.OPEN_APP: (
+        "افتح",
+        "افتحلي",
+        "شغل",
+        "هات",
+        "افتح برنامج",
+    ),
+    Intent.CLOSE_APP: (
+        "اقفل",
+        "قفل",
+        "سد",
+        "اقفل البرنامج",
+        "قفل التطبيق",
+    ),
+    Intent.SHOW_USAGE: (
+        "استخدام المعالج",
+        "الرام",
+        "الديسك",
+        "حالة الجهاز",
+        "حاله الجهاز",
+        "وريني الرام",
+        "وريني المعالج",
+        "استخدام الجهاز",
+        "السي بي يو",
+    ),
+    Intent.SHOW_PROCESSES: (
+        "العمليات",
+        "البرامج الشغالة",
+        "البرامج الشغاله",
+        "وريني العمليات",
+        "العمليات الجارية",
+    ),
+    Intent.LIST_APPS: (
+        "ايه البرامج",
+        "البرامج الموجودة",
+        "البرامج الموجوده",
+        "ايه اللي اقدر افتحه",
+        "البرامج المتاحه",
+    ),
+    Intent.HELP: (
+        "مساعدة",
+        "مساعده",
+        "بتعمل ايه",
+        "ايه اللي تعمله",
+        "الاوامر",
+    ),
+    Intent.SET_LANGUAGE: (
+        "حول للعربي",
+        "حول الي العربي",
+        "وضع عربي",
+        "عربي",
+        "حول للانجليزي",
+        "حول الي الانجليزي",
+        "وضع انجليزي",
+        "انجليزي",
+        "وضع تلقائي",
+        "اتوماتيك",
+        "اوتوماتيك",
+        "switch to arabic",
+        "switch to english",
+        "auto language",
+        "arabic mode",
+        "english mode",
+    ),
+    Intent.CONFIRM: (
+        "ايوه",
+        "ايوة",
+        "اكد",
+        "تمام",
+        "ماشي",
+        "اوك",
+    ),
+    Intent.CANCEL: (
+        "لا",
+        "الغي",
+        "بلاش",
+        "خلاص لا",
+        "الغي الامر",
+    ),
+}
+
+# English-only copy kept for per-utterance routing; INTENT_PHRASES stays the
+# merged table so phrase round-trip tests still cover every entry.
+INTENT_PHRASES_EN: Dict[Intent, Tuple[str, ...]] = {
+    intent: tuple(phrases) for intent, phrases in INTENT_PHRASES.items()
+}
+for _intent, _phrases in INTENT_PHRASES_AR.items():
+    INTENT_PHRASES[_intent] = tuple(INTENT_PHRASES.get(_intent, ())) + tuple(_phrases)
+
 # Every way people introduce a name: "named X", "its name is X", "and call it X" ...
 _NAME_INTRO = (
     r"(?:(?:and\s+)?(?:call|name)\s+it|(?:its|it's|it\s+is|the|whose|his|her|with\s+the|with)\s+name\s*(?:is|as|of)?|"
-    r"name\s+is|called|named|titled|name|as)"
+    r"name\s+is|called|named|titled|name|as|"
+    r"اسمه|اسمها|اسمو|باسم|اسم)"
 )
 _NAME_INTRO_RE = re.compile(rf"^(?:{_NAME_INTRO})\s+", re.IGNORECASE)
 _CREATE_FILE_RE = re.compile(
-    r"(?:create|make|new|touch)\s+(?:new\s+)?(?:file|document)\s*"
+    r"(?:create|make|new|touch|اعمل|انشئ|انشاء|عايز|عاوز)\s+"
+    r"(?:new\s+)?(?:file|document|ملف|مستند)(?:\s+جديد)?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
 _CREATE_FOLDER_RE = re.compile(
-    r"(?:create|make|new)\s+(?:new\s+)?(?:folder|directory|dir)\s*"
+    r"(?:create|make|new|اعمل|انشئ|انشاء)\s+"
+    r"(?:new\s+)?(?:folder|directory|dir|فولدر|مجلد)(?:\s+جديد)?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
 _RENAME_RE = re.compile(
-    r"(?:rename|change name of|change the name of|move)\s+"
-    r"(?:file|folder|directory)?\s*"
-    r"(?P<source>[\w.\-]+)\s+to\s+(?P<destination>[\w.\-]+)",
+    r"(?:rename|change name of|change the name of|move|غير اسم|سمي)\s+"
+    r"(?:file|folder|directory|الملف|المجلد|الفولدر)?\s*"
+    r"(?P<source>[\w.\-]+)\s+(?:to|الي|إلى|ل)\s+(?P<destination>[\w.\-]+)",
     re.IGNORECASE,
 )
 _DELETE_RE = re.compile(
-    r"(?:delete|remove|erase|unlink)\s+(?:file|folder|directory)?\s*"
+    r"(?:delete|remove|erase|unlink|امسح|احذف|شيل)\s+"
+    r"(?:file|folder|directory|ملف|مجلد|فولدر)?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
-_SPELLED_RE = re.compile(r"^(?:[a-z0-9][\s\-.,]+){2,}[a-z0-9]$", re.IGNORECASE)
+_SPELLED_RE = re.compile(
+    r"^(?:[a-z0-9][\s\-.,]+){2,}[a-z0-9]$"
+    r"|^(?:[\u0600-\u06FF][\s\-.,]+){2,}[\u0600-\u06FF]$",
+    re.IGNORECASE,
+)
 _OPEN_RE = re.compile(
-    r"(?:open|launch|start|run|play|watch)\s+"
-    r"(?:app|application|program|the)?\s*"
+    r"(?:open|launch|start|run|play|watch|افتح|افتحلي|شغل|هات)\s+"
+    r"(?:app|application|program|the|برنامج|التطبيق)?\s*"
     r"(?P<app>.+)$",
     re.IGNORECASE,
 )
 _CLOSE_RE = re.compile(
-    r"(?:close|quit|kill|stop|exit)\s+"
-    r"(?:app|application|program|the)?\s*"
+    r"(?:close|quit|kill|stop|exit|اقفل|قفل|سد)\s+"
+    r"(?:app|application|program|the|برنامج|التطبيق)?\s*"
     r"(?P<app>.+)$",
     re.IGNORECASE,
 )
@@ -393,25 +600,71 @@ _APPS_QUERY_RE = re.compile(
 
 _APP_KEYS = tuple(sorted(SPOKEN_APP_MAP.keys(), key=len, reverse=True))
 
-FALLBACK_TEXT = (
+_FALLBACK_TEXT_EN = (
     "Command not recognized. You can ask me to list files, open the browser, "
     "or show cpu usage."
 )
-
-HELP_TEXT = (
+_FALLBACK_TEXT_AR = (
+    "الامر مش مفهوم. تقدر تقول اعرض الملفات، افتح المتصفح، او وريني الرام."
+)
+_HELP_TEXT_EN = (
     "You can say: list files; create file called notes.txt; "
     "create folder called projects; rename old.txt to new.txt; "
-    "delete file notes.txt; open browser or open videos; close firefox; "
+    "delete file notes.txt; open browser or open google; close firefox; "
     "show processes; or show cpu ram and disk usage. "
+    "Say switch to arabic, switch to english, or auto language. "
     "Ask what apps are available to hear the app names I know."
 )
-
-APPS_HELP_TEXT = (
+_HELP_TEXT_AR = (
+    "تقدر تقول: اعرض الملفات؛ اعمل ملف اسمه notes.txt؛ "
+    "اعمل فولدر اسمه projects؛ غير اسم old.txt الي new.txt؛ "
+    "امسح ملف notes.txt؛ افتح المتصفح او افتح جوجل او افتح google؛ "
+    "اقفل فايرفوكس؛ وريني العمليات؛ او وريني الرام والمعالج. "
+    "قول حول للانجليزي، حول للعربي، او وضع تلقائي. "
+    "اسال ايه البرامج عشان تسمع الاسماء اللي اعرفها."
+)
+_APPS_HELP_TEXT_EN = (
     "I can open the browser, Firefox, Chrome or Edge, "
     "files for the file manager, terminal for the command line, "
     "editor or notepad, the calculator, videos for the video player, "
     "photos, and paint. Try saying open browser, open files, or open terminal."
 )
+_APPS_HELP_TEXT_AR = (
+    "اقدر افتح المتصفح وفايرفوكس وكروم وجوجل، "
+    "الفولدر لمدير الملفات، التيرمينال، "
+    "المفكرة، الالة الحاسبة، الفيديوهات، "
+    "الصور، وpaint. جرب قول افتح جوجل او افتح google او افتح المتصفح."
+)
+
+def _lang_key(language: Optional[str], text: str = "") -> str:
+    """Resolve en|ar from an explicit code or from the utterance script."""
+    if language:
+        code = language.lower().strip()
+        if code.startswith("ar"):
+            return "ar"
+        if code.startswith("en"):
+            return "en"
+    if has_arabic(text):
+        return "ar"
+    return "en"
+
+
+def fallback_text(language: Optional[str] = None, text: str = "") -> str:
+    return _FALLBACK_TEXT_AR if _lang_key(language, text) == "ar" else _FALLBACK_TEXT_EN
+
+
+def help_text(language: Optional[str] = None, text: str = "") -> str:
+    return _HELP_TEXT_AR if _lang_key(language, text) == "ar" else _HELP_TEXT_EN
+
+
+def apps_help_text(language: Optional[str] = None, text: str = "") -> str:
+    return _APPS_HELP_TEXT_AR if _lang_key(language, text) == "ar" else _APPS_HELP_TEXT_EN
+
+
+# Backward-compatible module defaults (English). Prefer the helpers above.
+FALLBACK_TEXT = _FALLBACK_TEXT_EN
+HELP_TEXT = _HELP_TEXT_EN
+APPS_HELP_TEXT = _APPS_HELP_TEXT_EN
 
 # Words the fuzzy matcher may repair. File names are never in this list.
 _COMMAND_VOCAB = tuple(sorted({
@@ -419,9 +672,26 @@ _COMMAND_VOCAB = tuple(sorted({
     "close", "quit", "list", "show", "display", "file", "files", "folder",
     "folders", "directory", "processes", "process", "running", "usage", "memory",
     "disk", "workspace", "called", "named", "name", "change", "confirm", "cancel", "help",
-    "applications", "available",
+    "app", "apps", "application", "applications", "available", "stop", "exit",
 }))
 _APP_VOCAB = tuple(k for k in SPOKEN_APP_MAP if " " not in k and len(k) >= 4)
+
+# Ordinary words fuzzy_fix must never rewrite into app/command near-misses.
+_PLAIN_WORDS = frozenset({
+    "move",
+    "find",
+    "search",
+    "show",
+    "biggest",
+    "largest",
+    "trash",
+    "bin",
+    "sort",
+    "copy",
+    "last",
+    "first",
+})
+_FIRST_TOKEN_VERBS = frozenset(OPEN_VERBS + CLOSE_VERBS + CREATE_VERBS + DELETE_VERBS)
 
 _LEFTOVER_INTENTS = {
     "files": Intent.LIST_FILES,
@@ -443,6 +713,17 @@ _LEFTOVER_INTENTS = {
     "apps": Intent.LIST_APPS,
     "applications": Intent.LIST_APPS,
     "programs": Intent.SHOW_PROCESSES,
+    # Arabic bare leftovers (post normalize_arabic)
+    "الملفات": Intent.LIST_FILES,
+    "ملفات": Intent.LIST_FILES,
+    "العمليات": Intent.SHOW_PROCESSES,
+    "عمليات": Intent.SHOW_PROCESSES,
+    "الرام": Intent.SHOW_USAGE,
+    "رام": Intent.SHOW_USAGE,
+    "الديسك": Intent.SHOW_USAGE,
+    "مساعدة": Intent.HELP,
+    "مساعده": Intent.HELP,
+    "البرامج": Intent.LIST_APPS,
 }
 
 
@@ -452,6 +733,7 @@ def _has_any(text: str, words: Tuple[str, ...]) -> bool:
 
 def normalize_speech(text: str) -> str:
     lowered = (text or "").strip().lower()
+    lowered = normalize_arabic(lowered)
     lowered = lowered.replace("’", "'").replace("‘", "'")
     lowered = lowered.replace("what's", "what is").replace("whats", "what is")
     lowered = lowered.replace("i'd", "i would")
@@ -463,6 +745,81 @@ def normalize_speech(text: str) -> str:
     lowered = _WORD_DOT.sub(".", lowered)
     lowered = _MULTI_SPACE.sub(" ", lowered).strip(" .,")
     return lowered
+
+
+def _dedupe_norm_phrases(phrases: Tuple[str, ...]) -> Tuple[str, ...]:
+    seen = []
+    for phrase in phrases:
+        normalized = normalize_speech(phrase)
+        if normalized and normalized not in seen:
+            seen.append(normalized)
+    return tuple(seen)
+
+
+# Matching runs on normalize_speech output; keep apostrophe originals for help text.
+_INTENT_PHRASES_NORM: Dict[Intent, Tuple[str, ...]] = {
+    intent: _dedupe_norm_phrases(phrases) for intent, phrases in INTENT_PHRASES.items()
+}
+_INTENT_PHRASES_NORM_EN: Dict[Intent, Tuple[str, ...]] = {
+    intent: _dedupe_norm_phrases(phrases) for intent, phrases in INTENT_PHRASES_EN.items()
+}
+_INTENT_PHRASES_NORM_AR: Dict[Intent, Tuple[str, ...]] = {
+    intent: _dedupe_norm_phrases(phrases) for intent, phrases in INTENT_PHRASES_AR.items()
+}
+_FILLER_PHRASES_NORM: Tuple[str, ...] = _dedupe_norm_phrases(FILLER_PHRASES)
+
+# Rebuild after normalize_speech exists so Arabic wake forms (ة→ه) match transcripts.
+_WAKE_PREFIX = re.compile(
+    r"^(?:(?:" + "|".join(
+        re.escape(normalize_speech(w)) for w in sorted(
+            {normalize_speech(x) for x in WAKE_WORDS_TO_STRIP}, key=len, reverse=True
+        )
+    ) + r")(?:\b|[\s,.!]|$)+)+"
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"\s+(?:and then|then|and|و بعدين|وبعدين|ثم)\s+", re.IGNORECASE)
+_CLAUSE_START_VERBS = frozenset(
+    OPEN_VERBS + CLOSE_VERBS + CREATE_VERBS + DELETE_VERBS
+    + _AR_OPEN_VERBS + _AR_CLOSE_VERBS + _AR_CREATE_VERBS + _AR_DELETE_VERBS
+    + _AR_RENAME_VERBS + _AR_LIST_VERBS
+    + ("rename", "list", "show", "display", "help", "move", "change", "confirm", "cancel")
+)
+
+
+def _clause_starts_command(fragment: str) -> bool:
+    text = (fragment or "").strip().lower()
+    if not text:
+        return False
+    for phrases in _INTENT_PHRASES_NORM.values():
+        for phrase in phrases:
+            if text == phrase or text.startswith(phrase + " "):
+                return True
+    first = text.split()[0]
+    return first in _CLAUSE_START_VERBS or first in INTENT_KEEP_WORDS
+
+
+def split_clauses(text: str) -> list[str]:
+    """Split on 'and then' / 'then' / 'and' when the next part starts a new command. Cap at 3."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = _CLAUSE_SPLIT_RE.split(text)
+    if len(parts) == 1:
+        return [text]
+    clauses: list[str] = [parts[0].strip()]
+    for part in parts[1:]:
+        part = part.strip()
+        if not part:
+            continue
+        if len(clauses) >= 3:
+            clauses[-1] = f"{clauses[-1]} and {part}".strip()
+            continue
+        if _clause_starts_command(part):
+            clauses.append(part)
+        else:
+            connector = " and "
+            clauses[-1] = f"{clauses[-1]}{connector}{part}".strip()
+    return [c for c in clauses if c][:3]
 
 
 def strip_wake_words(text: str) -> str:
@@ -478,20 +835,40 @@ def fuzzy_fix(text: str) -> str:
     """
     fixed = []
     in_name = False
-    for token in text.split():
-        if in_name or (len(token) < 4 or token in _COMMAND_VOCAB or token in SPOKEN_APP_MAP
-                       or re.search(r"[0-9._\-]", token)):
+    tokens = text.split()
+    for index, token in enumerate(tokens):
+        protect = (
+            in_name
+            or len(token) < 4
+            or token in _COMMAND_VOCAB
+            or token in SPOKEN_APP_MAP
+            or token in _PLAIN_WORDS
+            or has_arabic(token)
+            or re.search(r"[0-9._\-]", token)
+            or (index == 0 and token in _FIRST_TOKEN_VERBS)
+        )
+        if protect:
             fixed.append(token)
             in_name = in_name or token in {"called", "named", "to"}
             continue
-        match = difflib.get_close_matches(token, _COMMAND_VOCAB + _APP_VOCAB, n=1, cutoff=0.85)
-        fixed.append(match[0] if match else token)
+        cmd_match = difflib.get_close_matches(token, _COMMAND_VOCAB, n=1, cutoff=0.85)
+        app_match = difflib.get_close_matches(token, _APP_VOCAB, n=1, cutoff=0.9)
+        if cmd_match and app_match:
+            cmd_score = difflib.SequenceMatcher(None, token, cmd_match[0]).ratio()
+            app_score = difflib.SequenceMatcher(None, token, app_match[0]).ratio()
+            fixed.append(cmd_match[0] if cmd_score >= app_score else app_match[0])
+        elif cmd_match:
+            fixed.append(cmd_match[0])
+        elif app_match:
+            fixed.append(app_match[0])
+        else:
+            fixed.append(token)
     return " ".join(fixed)
 
 
 def strip_fillers(text: str) -> str:
     cleaned = f" {text} "
-    for phrase in FILLER_PHRASES:
+    for phrase in _FILLER_PHRASES_NORM:
         cleaned = re.sub(rf"\b{re.escape(phrase)}\b", " ", cleaned)
     tokens = []
     for token in cleaned.split():
@@ -505,13 +882,20 @@ def match_spoken_app(text: str) -> Optional[str]:
     """Return the longest generic app phrase found in spoken text."""
     blob = f" {normalize_speech(text)} "
     for key in _APP_KEYS:
-        if f" {key} " in blob or blob.strip() == key:
+        nk = normalize_speech(key)
+        if not nk:
+            continue
+        if f" {nk} " in blob or blob.strip() == nk:
             return key
     return None
 
 
 def _clean_name(value: str) -> str:
     token = (value or "").strip().strip("\"'")
+    # Second line of defence: never let a trailing clause leak into a name slot.
+    clause_parts = split_clauses(token)
+    if clause_parts:
+        token = clause_parts[0]
     token = _NAME_INTRO_RE.sub("", token)
     if _SPELLED_RE.match(token):
         token = re.sub(r"[\s\-.,]+", "", token)
@@ -533,8 +917,11 @@ def restore_case(slot: str, raw_text: str) -> str:
     """Give a lower-cased slot back the capitals the user/recognizer used ("mohamed" -> "Mohamed").
 
     Only the parts before the extension are restored; "Notes.TXT" becomes "Notes.txt".
+    Arabic names have no case — return them unchanged.
     """
     if not slot:
+        return slot
+    if has_arabic(slot):
         return slot
     originals = {}
     for word in re.findall(r"[A-Za-z0-9]+", raw_text or ""):
@@ -552,20 +939,41 @@ def _extract_app_slot(text: str) -> str:
     candidate = strip_fillers(candidate)
     candidate = re.sub(
         r"\b(open|launch|start|run|play|watch|close|quit|kill|stop|exit|"
-        r"app|application|program)\b",
+        r"app|application|program|"
+        r"افتح|افتحلي|شغل|هات|اقفل|قفل|سد|برنامج|التطبيق)\b",
         " ",
         candidate,
     )
     candidate = _MULTI_SPACE.sub(" ", candidate).strip(" .")
     if candidate:
+        known = match_spoken_app(candidate)
+        if known:
+            return known
+        # Filenames are not apps ("open notes.txt").
+        if "." in candidate or "/" in candidate or "\\" in candidate:
+            return ""
+        # Repair near-miss app names here so general fuzzy_fix can keep a strict 0.9 cutoff.
+        repaired = difflib.get_close_matches(candidate, _APP_VOCAB, n=1, cutoff=0.85)
+        if repaired:
+            return repaired[0]
         return candidate
     return match_spoken_app(text) or ""
 
 
-def _score_intent(text: str) -> Tuple[Intent, float]:
+def _phrase_table_for(language: Optional[str], text: str = "") -> Dict[Intent, Tuple[str, ...]]:
+    key = _lang_key(language, text)
+    if key == "ar":
+        return _INTENT_PHRASES_NORM_AR
+    if language and key == "en":
+        return _INTENT_PHRASES_NORM_EN
+    # Untyped / unknown: search the merged table so either language can match.
+    return _INTENT_PHRASES_NORM
+
+
+def _score_intent(text: str, language: Optional[str] = None) -> Tuple[Intent, float]:
     best = Intent.UNKNOWN
     best_score = 0.0
-    for intent, phrases in INTENT_PHRASES.items():
+    for intent, phrases in _phrase_table_for(language, text).items():
         for phrase in phrases:
             if text == phrase:
                 return intent, 1.0
@@ -580,33 +988,88 @@ def _rule_intent(stripped: str, original: str) -> Optional[Tuple[Intent, float]]
     if _APPS_QUERY_RE.search(original) or _APPS_QUERY_RE.search(stripped):
         if not _has_any(stripped, ("close", "kill", "quit", "running", "process", "processes")):
             return Intent.LIST_APPS, 0.96
+    if re.search(r"ايه\s+البرامج|البرامج\s+الموجود", stripped):
+        return Intent.LIST_APPS, 0.96
 
-    if _has_any(stripped, CREATE_VERBS) and _has_any(stripped, ("file", "document")):
+    if (
+        _has_any(stripped, CREATE_VERBS + _AR_CREATE_VERBS)
+        or _has_any(stripped, ("عايز", "عاوز"))
+    ) and _has_any(stripped, ("file", "document") + _AR_FILE_WORDS):
         return Intent.CREATE_FILE, 0.93
-    if _has_any(stripped, CREATE_VERBS) and _has_any(stripped, ("folder", "directory", "dir")):
+    if _has_any(stripped, CREATE_VERBS + _AR_CREATE_VERBS) and _has_any(
+        stripped, ("folder", "directory", "dir") + _AR_FOLDER_WORDS
+    ):
         return Intent.CREATE_FOLDER, 0.93
-    if _has_any(stripped, ("rename",)) or (
-        "change" in stripped and "name" in stripped
+    if (
+        _has_any(stripped, ("rename",) + _AR_RENAME_VERBS)
+        or ("change" in stripped and "name" in stripped)
+        or "غير اسم" in stripped
     ):
         return Intent.RENAME_FILE, 0.9
-    if _has_any(stripped, DELETE_VERBS):
+    if _has_any(stripped, DELETE_VERBS + _AR_DELETE_VERBS):
         return Intent.DELETE_FILE, 0.92
 
-    if _has_any(stripped, OPEN_VERBS):
-        return Intent.OPEN_APP, 0.9
-    if _has_any(stripped, CLOSE_VERBS):
-        return Intent.CLOSE_APP, 0.9
+    if _has_any(stripped, OPEN_VERBS + _AR_OPEN_VERBS):
+        if _extract_app_slot(stripped):
+            return Intent.OPEN_APP, 0.9
+        return None
+    if _has_any(stripped, CLOSE_VERBS + _AR_CLOSE_VERBS):
+        if _extract_app_slot(stripped):
+            return Intent.CLOSE_APP, 0.9
+        return None
 
-    if _has_any(stripped, ("process", "processes", "running")) and _has_any(
-        stripped, ("show", "list", "running", "task", "tasks")
+    if _has_any(stripped, ("process", "processes", "running") + _AR_PROCESS_WORDS) and (
+        _has_any(stripped, ("show", "list", "running", "task", "tasks") + _AR_LIST_VERBS)
+        or _has_any(stripped, _AR_PROCESS_WORDS)
     ):
         return Intent.SHOW_PROCESSES, 0.9
-    if _has_any(stripped, ("cpu", "ram", "memory", "disk", "usage", "resource", "resources")):
+    if _has_any(
+        stripped,
+        ("cpu", "ram", "memory", "disk", "usage", "resource", "resources") + _AR_USAGE_WORDS,
+    ):
         return Intent.SHOW_USAGE, 0.88
-    if _has_any(stripped, ("list", "show", "display")) and _has_any(
-        stripped, ("file", "files", "folder", "folders", "directory", "contents", "workspace")
+    if _has_any(stripped, ("list", "show", "display") + _AR_LIST_VERBS) and _has_any(
+        stripped,
+        ("file", "files", "folder", "folders", "directory", "contents", "workspace")
+        + _AR_FILE_WORDS
+        + _AR_FOLDER_WORDS,
     ):
         return Intent.LIST_FILES, 0.9
+    return None
+
+
+_RENAME_SOURCE_ONLY_RE = re.compile(
+    r"(?:rename|change name of|change the name of|move|غير اسم|سمي)\s+"
+    r"(?:file|folder|directory|الملف|المجلد|الفولدر)?\s*"
+    r"(?P<source>[\w.\-]+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_language_mode(text: str) -> Optional[str]:
+    """Map a language-switch utterance to auto|en|ar."""
+    t = normalize_speech(text)
+    if not t:
+        return None
+    if re.search(
+        r"\b(?:auto(?:matic)?(?:\s+language)?|bilingual(?:\s+mode)?|switch\s+to\s+auto)\b"
+        r"|وضع\s*تلقائي|اتوماتيك|اوتوماتيك",
+        t,
+    ):
+        return "auto"
+    # "حول للعربي" / "حول الي العربي" (definite الـ stuck on العربي).
+    if re.search(
+        r"\b(?:arabic(?:\s+mode)?|speak\s+arabic|switch\s+to\s+arabic|set\s+language\s+arabic)\b"
+        r"|حول.*(?:ال)?عربي|وضع\s*(?:ال)?عربي|(?:^|\s)(?:ال)?عربي(?:\s|$)",
+        t,
+    ):
+        return "ar"
+    if re.search(
+        r"\b(?:english(?:\s+mode)?|speak\s+english|switch\s+to\s+english|set\s+language\s+english)\b"
+        r"|حول.*(?:ال)?انجليزي|وضع\s*(?:ال)?انجليزي|(?:^|\s)(?:ال)?انجليزي(?:\s|$)|انكليزي",
+        t,
+    ):
+        return "en"
     return None
 
 
@@ -625,6 +1088,10 @@ def _fill_slots(intent: Intent, stripped: str) -> Dict[str, str]:
         if match:
             slots["source"] = _clean_name(match.group("source"))
             slots["destination"] = _clean_name(match.group("destination"))
+        else:
+            partial = _RENAME_SOURCE_ONLY_RE.search(stripped)
+            if partial:
+                slots["source"] = _clean_name(partial.group("source"))
     elif intent == Intent.DELETE_FILE:
         match = _DELETE_RE.search(stripped)
         if match:
@@ -633,67 +1100,132 @@ def _fill_slots(intent: Intent, stripped: str) -> Dict[str, str]:
         app = _extract_app_slot(stripped)
         if app:
             slots["app"] = app
+    elif intent == Intent.SET_LANGUAGE:
+        mode = _extract_language_mode(stripped)
+        if mode:
+            slots["language"] = mode
     return slots
 
 
 _BARE_APP_VERBS = frozenset({
-    "open", "launch", "start", "run", "close", "quit", "kill", "exit",
-    "open app", "open an app", "open application", "open program", "close app", "close an app",
+    "open", "launch", "start", "run", "close", "quit", "kill", "exit", "stop",
+    "open app", "open an app", "open application", "open program",
+    "run app", "run application",
+    "close app", "close an app", "close application",
+    "exit app", "exit application",
+    "stop application", "stop app",
+    "افتح", "افتحلي", "شغل", "هات", "اقفل", "قفل", "سد",
+    "افتح برنامج", "اقفل البرنامج", "قفل التطبيق", "سد البرنامج",
 })
 
-_QUESTIONS = {
-    Intent.CREATE_FILE: ("name", "What should I call the file?"),
-    Intent.CREATE_FOLDER: ("name", "What should I call the folder?"),
-    Intent.DELETE_FILE: ("name", "Which file should I delete?"),
-    Intent.OPEN_APP: ("app", "Which app should I open?"),
-    Intent.CLOSE_APP: ("app", "Which app should I close?"),
+_QUESTIONS_EN = {
+    Intent.CREATE_FILE: (("name", "What should I call the file?"),),
+    Intent.CREATE_FOLDER: (("name", "What should I call the folder?"),),
+    Intent.DELETE_FILE: (("name", "Which file should I delete?"),),
+    Intent.RENAME_FILE: (
+        ("source", "Rename which file?"),
+        ("destination", "Rename it to what?"),
+    ),
+    Intent.OPEN_APP: (("app", "Which app should I open?"),),
+    Intent.CLOSE_APP: (("app", "Which app should I close?"),),
+}
+_QUESTIONS_AR = {
+    Intent.CREATE_FILE: (("name", "اسم الملف ايه؟"),),
+    Intent.CREATE_FOLDER: (("name", "اسم المجلد ايه؟"),),
+    Intent.DELETE_FILE: (("name", "امسح انهي ملف؟"),),
+    Intent.RENAME_FILE: (
+        ("source", "اغير اسم انهي ملف؟"),
+        ("destination", "اسميه ايه؟"),
+    ),
+    Intent.OPEN_APP: (("app", "افتح انهي برنامج؟"),),
+    Intent.CLOSE_APP: (("app", "اقفل انهي برنامج؟"),),
 }
 
 
-def missing_slot(parsed: ParsedCommand) -> Optional[Tuple[str, str]]:
+def questions_for(language: Optional[str] = None, text: str = "") -> dict:
+    return _QUESTIONS_AR if _lang_key(language, text) == "ar" else _QUESTIONS_EN
+
+
+# Default English questions (typed GUI / tests without a language hint).
+_QUESTIONS = _QUESTIONS_EN
+
+
+def missing_slot(
+    parsed: ParsedCommand,
+    language: Optional[str] = None,
+) -> Optional[Tuple[str, str]]:
     """(slot, question) when a recognized command lacks its target, else None."""
-    entry = _QUESTIONS.get(parsed.intent)
-    if entry and not parsed.slots.get(entry[0]):
-        return entry
+    entries = questions_for(language, parsed.raw_text).get(parsed.intent)
+    if not entries:
+        return None
+    for slot, question in entries:
+        if not parsed.slots.get(slot):
+            return slot, question
     return None
 
 
 def answer_to_slot(slot: str, text: str) -> str:
-    if slot == "name":
+    if slot in ("name", "source", "destination"):
+        raw = strip_wake_words(normalize_speech(text))
+        if " to " in raw:
+            before, after = raw.split(" to ", 1)
+            piece = after if slot == "destination" else before
+            return snap_to_vocabulary(restore_case(_clean_name(piece), text))
         return extract_name_answer(text)
     cleaned = strip_fillers(fuzzy_fix(strip_wake_words(normalize_speech(text))))
     cleaned = re.sub(r"^(?:open|launch|start|close|quit)\s+", "", cleaned)
     return cleaned.strip(" .")
 
 
-def parse_command(raw_text: str) -> ParsedCommand:
-    original = strip_wake_words(normalize_speech(raw_text))
+def _parse_clause(raw_text: str, clause: str, language: Optional[str] = None) -> ParsedCommand:
+    original = clause.strip()
     if not original:
-        return ParsedCommand(intent=Intent.UNKNOWN, raw_text=raw_text, confidence=0.0)
+        return ParsedCommand(intent=Intent.UNKNOWN, raw_text=raw_text, confidence=0.0,
+                             language=_lang_key(language, raw_text))
 
-    original = fuzzy_fix(original)
+    lang = _lang_key(language, original)
     stripped = strip_fillers(original) or original
 
     refusal = danger_reason(original)
     if refusal:
         return ParsedCommand(intent=Intent.DANGEROUS, slots={"reason": refusal},
-                             raw_text=raw_text, confidence=1.0)
+                             raw_text=raw_text, confidence=1.0, language=lang)
 
     # Confirm / cancel must win over leftover filler matches like "ok".
     confirm_words = {"confirm", "confirmed", "yes", "yeah", "yep", "ok", "okay", "sure", "do it",
-                     "proceed", "go ahead", "delete it"}
+                     "proceed", "go ahead", "delete it",
+                     "ايوه", "ايوة", "اكد", "تمام", "ماشي", "اوك"}
     cancel_words = {"cancel", "no", "nope", "abort", "never mind", "nevermind", "stop it",
-                    "negative", "don't"}
+                    "negative", "don't",
+                    "لا", "الغي", "بلاش", "خلاص لا"}
     tokens = stripped.split()
     if stripped in confirm_words or (tokens and tokens[0] in confirm_words and len(tokens) <= 3):
-        return ParsedCommand(intent=Intent.CONFIRM, raw_text=raw_text, confidence=1.0)
+        return ParsedCommand(intent=Intent.CONFIRM, raw_text=raw_text, confidence=1.0, language=lang)
     if stripped in cancel_words or (tokens and tokens[0] in cancel_words and len(tokens) <= 3):
-        return ParsedCommand(intent=Intent.CANCEL, raw_text=raw_text, confidence=1.0)
+        return ParsedCommand(intent=Intent.CANCEL, raw_text=raw_text, confidence=1.0, language=lang)
+
+    # Language switch is mode-agnostic (works from EN or AR tables).
+    lang_mode = _extract_language_mode(stripped) or _extract_language_mode(original)
+    if lang_mode is not None and (
+        _score_intent(stripped, lang)[0] == Intent.SET_LANGUAGE
+        or _score_intent(stripped, None)[0] == Intent.SET_LANGUAGE
+        or re.search(
+            r"\b(?:switch|speak|mode|language|حول|وضع)\b|^(?:عربي|انجليزي|اتوماتيك|اوتوماتيك)$",
+            stripped,
+        )
+    ):
+        return ParsedCommand(
+            intent=Intent.SET_LANGUAGE,
+            slots={"language": lang_mode},
+            raw_text=raw_text,
+            confidence=0.98,
+            language=lang,
+        )
 
     ruled = _rule_intent(stripped, original)
-    scored_intent, scored_conf = _score_intent(stripped)
+    scored_intent, scored_conf = _score_intent(stripped, lang)
     if scored_intent is Intent.UNKNOWN:
-        scored_intent, scored_conf = _score_intent(original)
+        scored_intent, scored_conf = _score_intent(original, lang)
 
     if ruled and (scored_intent is Intent.UNKNOWN or ruled[1] >= scored_conf):
         intent, confidence = ruled
@@ -703,15 +1235,18 @@ def parse_command(raw_text: str) -> ParsedCommand:
     # Bare leftover after "show me the …" / "what is …"
     if intent is Intent.UNKNOWN or confidence < 0.5:
         leftover = stripped
+        leftover_tokens = leftover.split()
         if leftover in _LEFTOVER_INTENTS:
             intent = _LEFTOVER_INTENTS[leftover]
             confidence = 0.82
-        else:
+        elif len(leftover_tokens) <= 2:
             alias = match_spoken_app(leftover)
-            if alias and leftover not in {"files", "folder", "folders"}:
-                intent = Intent.OPEN_APP
-                confidence = 0.8
-                stripped = f"open {alias}"
+            if alias and leftover not in {"files", "folder", "folders", "فولدر", "مجلد", "الملفات"}:
+                first = leftover_tokens[0]
+                if leftover == alias or first in OPEN_VERBS + _AR_OPEN_VERBS:
+                    intent = Intent.OPEN_APP
+                    confidence = 0.8
+                    stripped = f"open {alias}"
 
     slots = _fill_slots(intent, stripped)
     first_word = (raw_text or "").strip().split(" ")[0].lower() if raw_text else ""
@@ -735,10 +1270,34 @@ def parse_command(raw_text: str) -> ParsedCommand:
             confidence = min(confidence, 0.4)
             if stripped not in _BARE_APP_VERBS:
                 intent = Intent.UNKNOWN
+    if intent == Intent.SET_LANGUAGE:
+        if slots.get("language"):
+            confidence = max(confidence, 0.95)
+        else:
+            intent = Intent.UNKNOWN
+            confidence = 0.0
 
     return ParsedCommand(
         intent=intent,
         slots=slots,
         raw_text=raw_text,
         confidence=confidence,
+        language=lang,
     )
+
+
+def parse_commands(raw_text: str, language: Optional[str] = None) -> list[ParsedCommand]:
+    """Parse each command clause in order (capped at 3)."""
+    original = strip_wake_words(normalize_speech(raw_text))
+    if not original:
+        return [ParsedCommand(intent=Intent.UNKNOWN, raw_text=raw_text, confidence=0.0,
+                              language=_lang_key(language, raw_text))]
+    original = fuzzy_fix(original)
+    clauses = split_clauses(original) or [original]
+    lang = _lang_key(language, original)
+    return [_parse_clause(raw_text, clause, lang) for clause in clauses]
+
+
+def parse_command(raw_text: str, language: Optional[str] = None) -> ParsedCommand:
+    """Parse only the first clause so a trailing clause never leaks into a slot."""
+    return parse_commands(raw_text, language=language)[0]

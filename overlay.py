@@ -2,9 +2,7 @@
 KernalSounder — floating voice overlay.
 
 A small always-on-top pill that stays out of the way while idle and expands
-into a live waveform bar when the wake word fires, similar to a phone
-assistant. Pure Tk canvas drawing: no images, no extra packages, and the
-animation timer only runs while the bar is open, so idle CPU stays at ~0.
+into a live waveform bar when the wake word fires. Pure Tk canvas drawing.
 """
 
 from __future__ import annotations
@@ -16,32 +14,34 @@ import tkinter as tk
 from typing import Callable, Dict, List, Optional
 
 from config import APP_NAME, IS_WINDOWS, RESULT_LINGER_SEC
+from mascot import draw_nova_bot
 
 KEY = "#010203"
-PANEL = "#2f3239"
-BORDER = "#464a54"
-TEXT = "#eceef3"
-MUTED = "#9aa0ad"
-DOT = "#3b445a"
-BLUE = (47, 123, 255)
-VIOLET = (146, 140, 255)
-DOT_RGB = (59, 68, 90)
-BTN = "#484c56"
-BTN_HOVER = "#585d69"
-SEND = "#3a73f0"
-SEND_HOVER = "#5287ff"
-DANGER = "#e5484d"
-DANGER_HOVER = "#f2666a"
-TONES = {"info": TEXT, "muted": MUTED, "ok": "#56d364", "bad": "#ff7b72", "warn": "#e3b341"}
+PANEL = "#1a1f2b"
+BORDER = "#343b4d"
+TEXT = "#f3f0ea"
+MUTED = "#9aa3b5"
+DOT = "#3a4256"
+TEAL = (62, 207, 191)
+CORAL = (255, 138, 106)
+DOT_RGB = (58, 66, 86)
+BTN = "#2c3344"
+BTN_HOVER = "#3a4256"
+SEND = "#2a9d8f"
+SEND_HOVER = "#3ecfbf"
+DANGER = "#ff6b6b"
+DANGER_HOVER = "#ff8585"
+TONES = {"info": TEXT, "muted": MUTED, "ok": "#6bcf7f", "bad": "#ff6b6b", "warn": "#e8b84a"}
 
-COMPACT_W, COMPACT_H = 236, 52
-WIDE_W, WIDE_H = 620, 170
+COMPACT_W, COMPACT_H = 268, 58
+WIDE_W, WIDE_H = 640, 180
 SLOTS = 21
 FRAME_MS = 33
 
 
 def _font(size: int, weight: str = "normal"):
-    return ("Segoe UI" if IS_WINDOWS else "Ubuntu", size, weight)
+    family = "Segoe UI" if IS_WINDOWS else "Ubuntu"
+    return (family, size, weight)
 
 
 def _mix(a, b, t: float) -> str:
@@ -51,8 +51,8 @@ def _mix(a, b, t: float) -> str:
 
 def _bar_color(amp: float) -> str:
     if amp < 0.12:
-        return _mix(DOT_RGB, BLUE, amp / 0.12)
-    return _mix(BLUE, VIOLET, (amp - 0.12) / 0.88)
+        return _mix(DOT_RGB, TEAL, amp / 0.12)
+    return _mix(TEAL, CORAL, (amp - 0.12) / 0.88)
 
 
 class VoiceOverlay:
@@ -60,10 +60,14 @@ class VoiceOverlay:
                  on_talk: Callable[[], None], on_stop: Callable[[], None],
                  on_send: Callable[[], None], on_confirm: Callable[[], None],
                  on_cancel: Callable[[], None], on_dashboard: Callable[[], None],
-                 on_quit: Callable[[], None], on_train: Optional[Callable[[], None]] = None) -> None:
+                 on_quit: Callable[[], None], on_train: Optional[Callable[[], None]] = None,
+                 on_language: Optional[Callable[[str], None]] = None,
+                 on_triggers: Optional[Callable[[], None]] = None) -> None:
         self._cb = dict(talk=on_talk, stop=on_stop, send=on_send, confirm=on_confirm,
-                        cancel=on_cancel, dashboard=on_dashboard, quit=on_quit, train=on_train)
+                        cancel=on_cancel, dashboard=on_dashboard, quit=on_quit, train=on_train,
+                        language=on_language, triggers=on_triggers)
         self._hint = hint
+        self._lang_mode = "auto"
         self._show_idle_pill = show_idle_pill
         self._phase = "idle"
         self._text = ""
@@ -94,7 +98,7 @@ class VoiceOverlay:
             except tk.TclError:
                 bg = PANEL
         try:
-            self.win.attributes("-alpha", 0.97)
+            self.win.attributes("-alpha", 0.98)
         except tk.TclError:
             pass
         self.canvas = tk.Canvas(self.win, bg=bg, highlightthickness=0, bd=0)
@@ -107,7 +111,15 @@ class VoiceOverlay:
         self._menu.add_command(label="Talk now", command=lambda: self._fire("talk"))
         self._menu.add_command(label="Open dashboard", command=lambda: self._fire("dashboard"))
         if on_train is not None:
-            self._menu.add_command(label="Train my voice\u2026", command=lambda: self._fire("train"))
+            self._menu.add_command(label="Teach my voice\u2026", command=lambda: self._fire("train"))
+        if on_triggers is not None:
+            self._menu.add_command(label="Automations\u2026", command=lambda: self._fire("triggers"))
+        if on_language is not None:
+            lang_menu = tk.Menu(self._menu, tearoff=0)
+            lang_menu.add_command(label="English", command=lambda: on_language("en"))
+            lang_menu.add_command(label="Arabic", command=lambda: on_language("ar"))
+            lang_menu.add_command(label="Auto (EN+AR)", command=lambda: on_language("auto"))
+            self._menu.add_cascade(label="Speech language", menu=lang_menu)
         self._menu.add_separator()
         self._menu.add_command(label=f"Quit {APP_NAME}", command=lambda: self._fire("quit"))
 
@@ -143,6 +155,11 @@ class VoiceOverlay:
         if self._phase == "idle":
             self._render()
 
+    def set_language_mode(self, mode: str) -> None:
+        self._lang_mode = (mode or "auto").lower()
+        if self._phase == "idle":
+            self._render()
+
     def set_level(self, value: float) -> None:
         self._level = max(self._level * 0.6, float(value))
 
@@ -167,6 +184,17 @@ class VoiceOverlay:
         if phase in ("listening", "thinking", "confirm", "result"):
             self._start_anim()
 
+    def _mood_for_phase(self) -> str:
+        if self._phase == "listening":
+            return "listening"
+        if self._phase == "thinking":
+            return "thinking"
+        if self._phase == "result":
+            return "ok" if self._tone in {"ok", "info"} else "bad"
+        if self._phase == "confirm":
+            return "listening"
+        return "idle"
+
     def _render(self) -> None:
         c = self.canvas
         c.delete("all")
@@ -190,37 +218,39 @@ class VoiceOverlay:
         self._place(w, h)
         c = self.canvas
         self._round_rect(1, 1, w - 2, h - 2, h // 2 - 1, fill=PANEL, outline=BORDER, tags=("bg", "talk"))
-        cx, cy = 27, h // 2
-        c.create_oval(cx - 17, cy - 17, cx + 17, cy + 17, fill=SEND, outline="", tags=("talk", "mic"))
-        c.create_line(cx, cy - 7, cx, cy + 1, width=self._lw(7), capstyle=tk.ROUND, fill="white", tags="talk")
-        c.create_arc(cx - 8, cy - 9, cx + 8, cy + 6, start=200, extent=140, style=tk.ARC,
-                     outline="white", width=self._lw(2), tags="talk")
-        c.create_line(cx, cy + 6, cx, cy + 10, width=self._lw(2), fill="white", tags="talk")
-        c.create_text(54, cy, text=self._hint, anchor="w", fill=TEXT, font=_font(10), tags="talk")
+        # Tiny robot instead of mic glyph
+        draw_nova_bot(c, 30, h // 2 + 2, scale=0.55, mood="idle",
+                      blink_phase=time.monotonic(), tags=("talk", "mic", "mascot"))
+        hint = self._hint
+        if self._lang_mode in {"en", "ar"}:
+            hint = f"{hint}  ·  {self._lang_mode.upper()}"
+        c.create_text(58, h // 2 - 1, text=hint, anchor="w", fill=TEXT, font=_font(10), tags="talk")
         mx = w - 24
         for dy in (-5, 0, 5):
-            c.create_line(mx - 6, cy + dy, mx + 6, cy + dy, fill=MUTED, width=self._lw(2), capstyle=tk.ROUND,
-                          tags="menu")
-        c.create_rectangle(mx - 12, cy - 12, mx + 12, cy + 12, outline="", fill="", tags="menu")
+            c.create_line(mx - 6, h // 2 + dy, mx + 6, h // 2 + dy, fill=MUTED,
+                          width=self._lw(2), capstyle=tk.ROUND, tags="menu")
+        c.create_rectangle(mx - 12, h // 2 - 12, mx + 12, h // 2 + 12, outline="", fill="", tags="menu")
         c.tag_bind("menu", "<ButtonRelease-1>", self._menu_click)
-        c.tag_bind("mic", "<Enter>", lambda _e: c.itemconfigure("mic", fill=SEND_HOVER))
-        c.tag_bind("mic", "<Leave>", lambda _e: c.itemconfigure("mic", fill=SEND))
 
     def _render_wide(self) -> None:
         w, h = WIDE_W, WIDE_H
         self._place(w, h)
         c = self.canvas
-        self._round_rect(1, 1, w - 2, h - 2, 30, fill=PANEL, outline=BORDER, tags="bg")
-        c.create_text(30, 30, text=self._text, anchor="w", width=int((w - 60) * self._k),
+        self._round_rect(1, 1, w - 2, h - 2, 28, fill=PANEL, outline=BORDER, tags="bg")
+        draw_nova_bot(c, 48, 46, scale=0.72, mood=self._mood_for_phase(),
+                      blink_phase=time.monotonic(), tags=("mascot",))
+        c.create_text(88, 28, text=self._text, anchor="w", width=int((w - 120) * self._k),
                       fill=TONES.get(self._tone, TEXT), font=_font(12), tags="label")
-        c.create_text(30, h - 30, text=APP_NAME, anchor="w", fill=MUTED, font=_font(8, "bold"))
+        c.create_text(88, h - 28, text=f"{APP_NAME}  ·  nova", anchor="w",
+                      fill=MUTED, font=_font(8, "bold"))
 
-        cy = 80
+        cy = 88
         left, right = 40, w - 40
         step = (right - left) / (SLOTS - 1)
         for i in range(SLOTS):
             x = left + i * step
-            self._bars.append(c.create_line(x, cy, x, cy + 0.01, width=self._lw(9), capstyle=tk.ROUND, fill=DOT))
+            self._bars.append(c.create_line(x, cy, x, cy + 0.01, width=self._lw(9),
+                                            capstyle=tk.ROUND, fill=DOT))
         self._amps = [0.0] * SLOTS
 
         if self._phase == "confirm":
@@ -338,7 +368,7 @@ class VoiceOverlay:
     def _update_bars(self) -> None:
         c = self.canvas
         k = self._k
-        cy = 80 * k
+        cy = 88 * k
         left, right = 40, self._size[0] - 40
         step = (right - left) / (SLOTS - 1)
         for i, item in enumerate(self._bars):

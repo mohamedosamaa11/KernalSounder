@@ -85,32 +85,72 @@ WAKE_WORDS_TO_STRIP = (
     "hey kernal",
     "kernel sounder",
     "kernal sounder",
+    # Arabic wake phrases the recognizer may keep in the transcript (not the wake model).
+    "يا نورا",
+    "نورا",
+    "يا نورة",
+    "يا نوره",
+    "نوره",
 )
 
 # --- Command capture (voice activity detection) -------------------------------
 VAD_AGGRESSIVENESS = 2
 CAPTURE_START_TIMEOUT_SEC = 4.0           # wait this long for the user to start talking
-CAPTURE_END_SILENCE_SEC = 0.75            # this much silence ends the command
-CAPTURE_MAX_SEC = 8.0
-CAPTURE_MIN_SPEECH_SEC = 0.25
+CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.95)  # don't cut trailing words
+CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 10.0)
+CAPTURE_MIN_SPEECH_SEC = 0.30
 
 # --- Speech-to-text -----------------------------------------------------------
 # whisper = offline faster-whisper (default) · google = SpeechRecognition cloud API
 STT_BACKEND = _env("KS_STT", "whisper").lower()
-WHISPER_MODEL = _env("KS_WHISPER_MODEL", "tiny.en")
+# auto = per-utterance EN/AR router (base.en + Arabic / multilingual model).
+STT_LANGUAGE = _env("KS_STT_LANGUAGE", "auto").strip().lower() or "auto"
+if STT_LANGUAGE not in {"auto", "en", "ar"}:
+    STT_LANGUAGE = "auto"
+# Accuracy defaults (tiny was too weak). Override with KS_WHISPER_MODEL(_EN).
+WHISPER_MODEL_EN = _env("KS_WHISPER_MODEL_EN", "base.en")
+# Multilingual base for Arabic (much stronger than tiny). Optional Egyptian:
+# KS_WHISPER_MODEL=moeshawky/faster-whisper-small-egyptian-arabic
+_WHISPER_MODEL_ENV = _env("KS_WHISPER_MODEL", "")
+_WHISPER_AR_DEFAULT = "base"
+if _WHISPER_MODEL_ENV:
+    WHISPER_MODEL = _WHISPER_MODEL_ENV
+elif STT_LANGUAGE in {"auto", "ar"}:
+    WHISPER_MODEL = _WHISPER_AR_DEFAULT
+else:
+    WHISPER_MODEL = WHISPER_MODEL_EN
+WHISPER_MODEL_AR_FALLBACK = _env("KS_WHISPER_MODEL_FALLBACK", "base")
 WHISPER_COMPUTE_TYPE = _env("KS_WHISPER_COMPUTE", "int8")
 WHISPER_THREADS = max(1, min(4, os.cpu_count() or 2))
-WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 1))
+# Beam search: 1 is greedy/noisy; 5 is much more accurate on short commands.
+WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 5))
 WHISPER_DIR = MODELS_DIR / "whisper"
 STT_NETWORK_ERROR = "Network error. Google speech recognition requires internet."
+# Kept for logs / optional single-model detect; dual-router auto mode rarely needs it.
+STT_LANG_MIN_PROB = _env_float("KS_STT_LANG_MIN_PROB", 0.45)
+# Pad short clips so Whisper sees clearer word edges.
+STT_PAD_SEC = _env_float("KS_STT_PAD", 0.25)
 
 # Biases the recognizer toward the command vocabulary (big accuracy win).
 STT_VOCAB_PROMPT = (
     "Voice commands: list files. create file called notes.txt. "
     "create folder called projects. rename old.txt to new.txt. "
-    "delete file report.txt. open browser. open firefox. open terminal. "
-    "open notepad. open calculator. close chrome. show processes. "
-    "show cpu, ram and disk usage. help. confirm. cancel."
+    "delete file report.txt. open browser. open google. open chrome. "
+    "close google. close chrome. close browser. open firefox. "
+    "open terminal. open notepad. open calculator. "
+    "show processes. show cpu, ram and disk usage. "
+    "help. confirm. cancel. switch to arabic. switch to english. auto language."
+)
+
+# Balanced open/close pairs — an open-heavy prompt made Whisper hear افتح instead of اقفل.
+STT_VOCAB_PROMPT_AR = (
+    "اوامر صوتية: اقفل جوجل. افتح جوجل. اقفل google. افتح google. "
+    "اقفل كروم. افتح كروم. اقفل chrome. افتح chrome. "
+    "اقفل المتصفح. افتح المتصفح. اقفل فايرفوكس. افتح فايرفوكس. "
+    "اعرض الملفات. اعمل ملف اسمه notes.txt. امسح ملف report.txt. "
+    "افتح التيرمينال. افتح المفكرة. اقفل المفكرة. "
+    "وريني العمليات. وريني الرام. مساعدة. ايوه. الغي. "
+    "حول للانجليزي. حول للعربي. وضع تلقائي."
 )
 
 # --- Voice output -------------------------------------------------------------
@@ -127,6 +167,11 @@ GUI_QUEUE_POLL_MS = 60
 MAX_LOG_WIDGET_LINES = 200
 MONITOR_INTERVAL_SEC = 1.5
 
+# --- Local triggers (folder / time / app) ------------------------------------
+TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", True)
+TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 3.0)
+TRIGGERS_FILE = BASE_DIR / "triggers.json"
+
 # --- Resource guards ----------------------------------------------------------
 PROCESS_LIST_LIMIT = 18
 CONFIRM_TIMEOUT_SEC = 30
@@ -138,6 +183,7 @@ SPOKEN_APP_MAP = {
     "web browser": "browser",
     "internet": "browser",
     "web": "browser",
+    "google": "chrome",
     "firefox": "firefox",
     "chrome": "chrome",
     "google chrome": "chrome",
@@ -187,6 +233,36 @@ SPOKEN_APP_MAP = {
     "images": "images",
     "eog": "images",
     "paint": "paint",
+    # Arabic aliases (Egyptian + MSA). Matched after normalize_arabic.
+    "فولدر": "files",
+    "الفولدر": "files",
+    "مجلد": "files",
+    "المجلد": "files",
+    "مدير الملفات": "files",
+    "متصفح": "browser",
+    "المتصفح": "browser",
+    "جوجل": "chrome",
+    "قوقل": "chrome",
+    "حوحل": "chrome",  # common ASR misspelling of جوجل
+    "جوجل كروم": "chrome",
+    "قوقل كروم": "chrome",
+    "كروم": "chrome",
+    "فايرفوكس": "firefox",
+    "فاير فوكس": "firefox",
+    "ايدج": "edge",
+    "إيدج": "edge",
+    "تيرمينال": "terminal",
+    "التيرمينال": "terminal",
+    "طرفية": "terminal",
+    "مفكرة": "editor",
+    "المفكرة": "editor",
+    "نوتباد": "editor",
+    "الة حاسبة": "calculator",
+    "الالة الحاسبة": "calculator",
+    "حاسبة": "calculator",
+    "فيديوهات": "videos",
+    "الفيديوهات": "videos",
+    "مشغل فيديو": "videos",
 }
 
 # The security whitelist: nothing outside this table can ever be launched.

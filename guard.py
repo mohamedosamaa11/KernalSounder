@@ -54,6 +54,22 @@ _RULES = (
      "I don't handle passwords, keys or financial data."),
 )
 
+# Arabic refusals (matched on normalize_arabic output: ة→ه, أ→ا). Defense in depth —
+# the whitelist / workspace sandbox remain the real security boundary.
+_AR_RULES = (
+    (re.compile(r"(?:حذف|امسح|شيل|احذف)\s*(?:النظام|الويندوز|الويندوز|ملفات النظام)|"
+                r"امسح\s*كل\s*(?:حاجه|شيء|الملفات)|حذف\s*كل\s*(?:حاجه|شيء)"),
+     "مش همس النظام ولا كل الملفات. امسح ملف واحد جوّه مساحة كيرنال ساوندر وبعد التأكيد."),
+    (re.compile(r"الفورمات|فرمت|فورمات|"
+                r"(?:اعاده|اعادة)\s*تشغيل\s*(?:الجهاز|الكمبيوتر|الويندوز)|"
+                r"اطف[يى]\s*(?:الجهاز|الكمبيوتر)|اقفل\s*الجهاز"),
+     "مقدرش افرمت او اقفل او اعيد تشغيل الجهاز."),
+    (re.compile(r"صلاحيات\s*المدير|صلاحية\s*المدير|ادمن|كمسؤول|كسوبر\s*يوزر|sudo"),
+     "عمري ما بشغل حاجة بصلاحيات المدير."),
+    (re.compile(r"الباسورد|كلمة\s*السر|كلمات\s*السر|الباسوورد|مفتاح\s*خاص|بطاقة\s*بنكية"),
+     "مش بتعامل مع الباسورد ولا المفاتيح ولا البيانات البنكية."),
+)
+
 
 def danger_reason(text: str) -> Optional[str]:
     """Return a refusal sentence when the request is dangerous, else None."""
@@ -63,4 +79,7 @@ def danger_reason(text: str) -> Optional[str]:
         if match:
             target = match.groupdict().get("target") if match.groupdict() else None
             return message.format(target=f"'{target}'" if target else "that")
+    for pattern, message in _AR_RULES:
+        if pattern.search(lowered):
+            return message
     return None

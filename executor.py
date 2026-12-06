@@ -250,13 +250,20 @@ def _launch_installed(entry) -> Optional[str]:
 def _usage_snapshot() -> str:
     cpu = psutil.cpu_percent(interval=0.15)
     mem = psutil.virtual_memory()
-    disk = psutil.disk_usage(str(Path.home().anchor or "/"))
     gb = 1024 ** 3
-    return (
-        f"CPU {cpu:.0f} percent. "
-        f"RAM {mem.used / gb:.1f} of {mem.total / gb:.1f} gigabytes, {mem.percent:.0f} percent. "
-        f"Disk {disk.used / gb:.1f} of {disk.total / gb:.1f} gigabytes, {disk.percent:.0f} percent."
-    )
+    parts = [
+        f"CPU {cpu:.0f} percent.",
+        f"RAM {mem.used / gb:.1f} of {mem.total / gb:.1f} gigabytes, {mem.percent:.0f} percent.",
+    ]
+    # Some Windows/psutil builds raise SystemError on disk_usage("C:\\").
+    try:
+        disk = psutil.disk_usage(str(Path.home().anchor or "/"))
+        parts.append(
+            f"Disk {disk.used / gb:.1f} of {disk.total / gb:.1f} gigabytes, {disk.percent:.0f} percent."
+        )
+    except (OSError, SystemError, psutil.Error):
+        pass
+    return " ".join(parts)
 
 
 def _process_table(limit: int = PROCESS_LIST_LIMIT) -> str:
@@ -295,9 +302,14 @@ def execute(command: ParsedCommand, validation: ValidationResult) -> ExecutionRe
 
     try:
         if intent in (Intent.HELP, Intent.LIST_APPS):
-            from nlp_engine import APPS_HELP_TEXT, HELP_TEXT
+            from nlp_engine import apps_help_text, help_text
 
-            spoken = APPS_HELP_TEXT if intent == Intent.LIST_APPS else HELP_TEXT
+            lang = getattr(command, "language", None)
+            spoken = (
+                apps_help_text(lang, command.raw_text)
+                if intent == Intent.LIST_APPS
+                else help_text(lang, command.raw_text)
+            )
             return ExecutionResult(True, spoken, spoken, display)
 
         if intent == Intent.SHOW_USAGE:

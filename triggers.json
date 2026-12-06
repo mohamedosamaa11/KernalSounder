@@ -1,0 +1,27 @@
+{
+  "triggers": [
+    {
+      "id": "new-pdf",
+      "type": "folder",
+      "path": "~/Downloads",
+      "pattern": "*.pdf",
+      "event": "created",
+      "cooldown_sec": 30,
+      "action": "speak:New PDF in Downloads"
+    },
+    {
+      "id": "morning",
+      "type": "time",
+      "at": "09:00",
+      "days": ["sun", "mon", "tue", "wed", "thu"],
+      "action": "show cpu ram and disk usage"
+    },
+    {
+      "id": "chrome-open",
+      "type": "app",
+      "process": "chrome.exe",
+      "event": "opened",
+      "action": "speak:Chrome is open"
+    }
+  ]
+}

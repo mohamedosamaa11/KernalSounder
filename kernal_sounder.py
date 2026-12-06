@@ -44,6 +44,10 @@ from config import (
     MONITOR_INTERVAL_SEC,
     SHOW_IDLE_PILL,
     STT_BACKEND,
+    STT_LANGUAGE,
+    TRIGGER_POLL_SEC,
+    TRIGGERS_ENABLED,
+    TRIGGERS_FILE,
     WAKE_COOLDOWN_SEC,
     WAKE_ENABLED,
     WAKE_MODEL,
@@ -60,7 +64,13 @@ from audio import CommandRecorder, MicStream, play_earcon, rms_level
 from config import CHUNK_SAMPLES, MODELS_DIR, SAMPLE_RATE
 from executor import ExecutionResult, execute
 from gui import KernelSounderGUI
-from nlp_engine import FALLBACK_TEXT, answer_to_slot, missing_slot, parse_command
+from nlp_engine import (
+    answer_to_slot,
+    fallback_text,
+    missing_slot,
+    parse_command,
+    parse_commands,
+)
 from security import (
     Intent,
     ParsedCommand,
@@ -69,7 +79,8 @@ from security import (
     ensure_workspace,
     validate,
 )
-from stt_engine import STTEngine, STTNetworkError
+from stt_engine import STTEngine, STTNetworkError, TranscriptionResult
+from triggers import TriggerEngine, prepare_action
 from tts_engine import TTSEngine
 
 PendingDelete = Tuple[ParsedCommand, ValidationResult]
@@ -119,6 +130,8 @@ class KernelSounder:
             on_confirm=self.confirm_from_ui,
             on_cancel=self.cancel_from_ui,
             on_typed=lambda text: self.submit_text(text, source="typed"),
+            on_language=self.set_speech_language,
+            on_triggers=self.open_triggers_manager,
             overlay_callbacks=dict(
                 on_talk=self.request_capture,
                 on_stop=self.stop_from_ui,
@@ -128,23 +141,61 @@ class KernelSounder:
                 on_dashboard=self.gui_show_dashboard,
                 on_quit=self.quit,
                 on_train=self.open_trainer,
+                on_language=self.set_speech_language,
+                on_triggers=self.open_triggers_manager,
             ),
             on_train=self.open_trainer,
             start_hidden=not args.dashboard,
             hint=hint if self.wake_enabled else "Click to talk",
             show_idle_pill=not args.no_pill and SHOW_IDLE_PILL,
         )
+        self._trigger_thread_started = False
         self.tts = TTSEngine(enabled=not args.mute)
         self.stt = STTEngine(
             backend=args.stt,
             model=args.whisper_model,
             on_status=lambda text: self.gui.emit("status", text=text),
         )
+        if getattr(args, "language", None):
+            self.stt.language = args.language
+        self.gui.emit("language", mode=self.stt.language)
+        self.triggers = TriggerEngine(TRIGGERS_FILE)
+        self._triggers_on = TRIGGERS_ENABLED and not getattr(args, "no_triggers", False)
+        if self._triggers_on:
+            count = self.triggers.load(TRIGGERS_FILE)
+            logging.info("Triggers loaded: %d from %s", count, TRIGGERS_FILE)
+            self._log(f"Triggers loaded: {count}", "info")
+        else:
+            logging.info("Triggers disabled (--no-triggers or KS_TRIGGERS=0)")
 
         threading.Thread(target=self._load_models, name="ks-models", daemon=True).start()
         threading.Thread(target=self._voice_loop, name="ks-voice", daemon=True).start()
         threading.Thread(target=self._monitor_loop, name="ks-monitor", daemon=True).start()
+        if self._triggers_on and self.triggers.enabled:
+            self._start_trigger_thread()
         self._log(f"{APP_NAME} ready. Workspace: {WORKSPACE}", "info")
+
+    def _start_trigger_thread(self) -> None:
+        if self._trigger_thread_started:
+            return
+        self._trigger_thread_started = True
+        threading.Thread(target=self._trigger_loop, name="ks-triggers", daemon=True).start()
+
+    def open_triggers_manager(self) -> None:
+        """Dashboard / pill menu: edit triggers.json visually and reload live."""
+        self.gui_show_dashboard()
+
+        def _reload() -> None:
+            if not self._triggers_on:
+                raise RuntimeError("Triggers are disabled (--no-triggers / KS_TRIGGERS=0).")
+            count = self.triggers.load(TRIGGERS_FILE)
+            self._start_trigger_thread()
+            self._log(f"Triggers reloaded: {count}", "ok")
+            logging.info("Triggers reloaded: %d from %s", count, TRIGGERS_FILE)
+
+        from triggers_ui import TriggersManager
+
+        TriggersManager(self.gui.root, self.triggers, on_saved=_reload)
 
     def _log(self, text: str, tag: str = "info") -> None:
         self.gui.emit("log", text=text, tag=tag)
@@ -217,6 +268,30 @@ class KernelSounder:
     def gui_show_dashboard(self) -> None:
         self.gui.emit("show_dashboard")
 
+    def set_speech_language(self, mode: str, *, announce: bool = True) -> None:
+        """Switch STT/NLU mode: auto | en | ar (voice, dashboard, or overlay)."""
+        try:
+            applied = self.stt.set_language(mode)
+        except Exception as exc:
+            logging.exception("Language switch failed")
+            self._ui("result", f"Language switch failed: {exc}", "bad")
+            if announce:
+                self.tts.speak("Language switch failed.")
+            return
+        labels = {
+            "auto": ("Auto bilingual mode.", "وضع تلقائي عربي وانجليزي."),
+            "en": ("English mode.", "English mode."),
+            "ar": ("Arabic mode. You can say افتح جوجل.", "وضع عربي. تقدر تقول افتح جوجل."),
+        }
+        en_msg, ar_msg = labels.get(applied, labels["auto"])
+        spoken = ar_msg if applied == "ar" else en_msg
+        self.gui.emit("language", mode=applied)
+        self.gui.emit("status", text=f"speech language={applied}")
+        self._log(f"Speech language → {applied}", "info")
+        self._ui("result", spoken, "ok")
+        if announce:
+            self.tts.speak(spoken)
+
     def run(self) -> None:
         logging.info("Starting %s", APP_NAME)
         try:
@@ -261,6 +336,10 @@ class KernelSounder:
                 self.stt.set_app_names(CATALOG.allowed_names())
             except Exception:
                 pass
+            report = self.stt.load_report()
+            logging.info(report)
+            print(report, flush=True)
+            self._log(report, "info")
             self._log(f"Speech recognition ready: {self.stt.describe()} "
                       f"({time.monotonic() - started:.1f}s)", "ok")
             self.gui.emit("status", text="Ready. Say the wake word or press Talk.")
@@ -476,9 +555,17 @@ class KernelSounder:
             if not self.stt.ready.is_set():
                 self._ui("thinking", "Loading the speech model…", "muted")
             started = time.monotonic()
-            text = self.stt.transcribe(audio)
-            logging.info("STT %.2fs for %.1fs audio: %r", time.monotonic() - started,
-                         len(audio) / 16000, text)
+            result = self.stt.transcribe(audio)
+            if not isinstance(result, TranscriptionResult):
+                result = TranscriptionResult(text=str(result or ""))
+            logging.info(
+                "STT %.2fs for %.1fs audio: lang=%s p=%.2f text=%r",
+                time.monotonic() - started,
+                len(audio) / 16000,
+                result.language,
+                result.language_probability,
+                result.text,
+            )
         except STTNetworkError as exc:
             self._state = "idle"
             self._ui("result", str(exc), "bad")
@@ -492,7 +579,18 @@ class KernelSounder:
             return
 
         self._state = "idle"
-        if not text:
+        if result.uncertain:
+            msg = (
+                "I didn't catch which language that was. Please repeat in English or Arabic."
+                if (result.language or "en") != "ar"
+                else "مش فاهم اللغة كويس. قول تاني بالعربي او بالانجليزي."
+            )
+            self.gui.emit("status", text=f"language uncertain ({result.language or '?'} "
+                                         f"{result.language_probability:.0%})")
+            self._ui("result", msg, "warn")
+            self.tts.speak(msg)
+            return
+        if not result.text:
             if reason == "followup" and self._pending is not None:
                 self._ui("result", "Say confirm or cancel.", "warn")
                 self.tts.speak("Please say confirm or cancel.")
@@ -501,9 +599,13 @@ class KernelSounder:
                 self._awaiting = None
                 self._ui("result", "Sorry, I didn't catch that.", "muted")
             return
-        self._handle_text(text, source="voice")
+        # Locked mode wins over per-utterance detection for NLU routing.
+        nlu_lang = result.language
+        if self.stt.language in {"en", "ar"}:
+            nlu_lang = self.stt.language
+        self._handle_text(result.text, source="voice", language=nlu_lang)
 
-    def _handle_text(self, text: str, source: str) -> None:
+    def _handle_text(self, text: str, source: str, language: Optional[str] = None) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             return
@@ -511,7 +613,7 @@ class KernelSounder:
             self.gui.emit("status", text="Still working on the previous command.")
             return
         try:
-            self._process(cleaned, source)
+            self._process(cleaned, source, language=language)
         except Exception as exc:
             logging.exception("Command pipeline failed")
             self.gui.emit("validation", state=ValidationState.ERROR.value, reason=str(exc), action="")
@@ -521,15 +623,19 @@ class KernelSounder:
         finally:
             self._busy.release()
 
-    def _process(self, text: str, source: str) -> None:
+    def _process(self, text: str, source: str, language: Optional[str] = None) -> None:
         self.gui.emit("heard", text=text)
+        if language:
+            self.gui.emit("status", text=f"language={language}")
         if source != "gui":
-            self._ui("thinking", f"“{text}”", "info")
-        parsed = parse_command(text)
+            lang_note = f" [{language}]" if language else ""
+            self._ui("thinking", f"“{text}”{lang_note}", "info")
+        commands = parse_commands(text, language=language)
+        parsed = commands[0]
         slots = ", ".join(f"{k}={v}" for k, v in parsed.slots.items())
         self.gui.emit("intent", intent=parsed.intent.value, confidence=parsed.confidence, slots=slots)
-        logging.info("Heard [%s]: %s -> %s %s %.2f", source, text, parsed.intent.value,
-                     parsed.slots, parsed.confidence)
+        logging.info("Heard [%s]: %s -> %s %s %.2f lang=%s", source, text, parsed.intent.value,
+                     parsed.slots, parsed.confidence, parsed.language)
 
         if self._pending is not None and time.monotonic() - self._pending_at > CONFIRM_TIMEOUT_SEC:
             self._clear_pending("The pending delete expired.")
@@ -554,7 +660,7 @@ class KernelSounder:
             fresh = time.monotonic() - awaiting["at"] <= CONFIRM_TIMEOUT_SEC
             standalone = (parsed.intent not in (Intent.UNKNOWN, Intent.CONFIRM, Intent.CANCEL)
                           and parsed.confidence >= 0.85 and len(text.split()) >= 2
-                          and missing_slot(parsed) is None)
+                          and missing_slot(parsed, language=parsed.language) is None)
             if fresh and parsed.intent == Intent.CANCEL:
                 self._ui("result", "Okay, cancelled.", "muted")
                 self.tts.speak("Okay, cancelled.")
@@ -564,74 +670,102 @@ class KernelSounder:
                 if not value:
                     self._ui("result", "Sorry, I didn't catch that.", "muted")
                     return
-                parsed = ParsedCommand(intent=awaiting["intent"], slots={awaiting["slot"]: value},
-                                       raw_text=text, confidence=0.9)
+                merged = {**awaiting.get("slots", {}), awaiting["slot"]: value}
+                parsed = ParsedCommand(
+                    intent=awaiting["intent"],
+                    slots=merged,
+                    raw_text=text,
+                    confidence=0.9,
+                    language=awaiting.get("language", "en"),
+                )
                 self.gui.emit("intent", intent=parsed.intent.value, confidence=parsed.confidence,
-                              slots=f"{awaiting['slot']}={value}")
+                              slots=", ".join(f"{k}={v}" for k, v in parsed.slots.items()))
                 logging.info("Follow-up answer %r -> %s %s", text, parsed.intent.value, parsed.slots)
+                commands = [parsed]
 
-        if parsed.intent in (Intent.CONFIRM, Intent.CANCEL):
-            self.gui.emit("validation", state="IDLE", reason="Nothing is waiting for confirmation.", action="")
-            self._ui("result", "Nothing is waiting for confirmation.", "muted")
-            return
+        for index, parsed in enumerate(commands):
+            if parsed.intent in (Intent.CONFIRM, Intent.CANCEL):
+                self.gui.emit("validation", state="IDLE", reason="Nothing is waiting for confirmation.", action="")
+                self._ui("result", "Nothing is waiting for confirmation.", "muted")
+                return
 
-        if parsed.intent == Intent.DANGEROUS:
-            reason = parsed.slots.get("reason", "That request is not allowed.")
-            self.gui.emit("validation", state=ValidationState.BLOCKED.value, reason=reason,
-                          action="(refused by the safety guard)")
-            self._log(f"SECURITY refused {text!r}: {reason}", "bad")
-            logging.warning("Security refusal: %r -> %s", text, reason)
-            self._ui("result", f"Refused: {reason}", "bad")
-            self.tts.speak(reason)
-            return
+            if parsed.intent == Intent.SET_LANGUAGE:
+                mode = parsed.slots.get("language") or "auto"
+                self.set_speech_language(mode, announce=True)
+                return
 
-        missing = missing_slot(parsed)
-        if missing is not None and parsed.intent != Intent.UNKNOWN:
-            slot, question = missing
-            self._awaiting = {"intent": parsed.intent, "slot": slot, "question": question,
-                              "at": time.monotonic()}
-            self.gui.emit("status", text=question)
-            self._ui("listening" if source == "voice" else "result", question, "info")
-            self.tts.speak(question)
-            if self.mic is not None and source == "voice":
-                self._followup_after_tts = True
-            return
+            if parsed.intent == Intent.DANGEROUS:
+                reason = parsed.slots.get("reason", "That request is not allowed.")
+                self.gui.emit("validation", state=ValidationState.BLOCKED.value, reason=reason,
+                              action="(refused by the safety guard)")
+                self._log(f"SECURITY refused {text!r}: {reason}", "bad")
+                logging.warning("Security refusal: %r -> %s", text, reason)
+                self._ui("result", f"Refused: {reason}", "bad")
+                self.tts.speak(reason)
+                return
 
-        if parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45:
-            self.gui.emit(
-                "validation",
-                state=ValidationState.BLOCKED.value,
-                reason=FALLBACK_TEXT,
-                action="(blocked — raw voice is never a command)",
-            )
-            self._log(f"Unmapped: {text!r}", "warn")
-            self._ui("result", f"“{text}” is not a command I know.", "bad")
-            self.tts.speak(FALLBACK_TEXT)
-            return
+            missing = missing_slot(parsed, language=parsed.language)
+            if missing is not None and parsed.intent != Intent.UNKNOWN:
+                slot, question = missing
+                self._awaiting = {
+                    "intent": parsed.intent,
+                    "slot": slot,
+                    "question": question,
+                    "slots": dict(parsed.slots),
+                    "language": parsed.language,
+                    "at": time.monotonic(),
+                }
+                self.gui.emit("status", text=question)
+                self._ui("listening" if source == "voice" else "result", question, "info")
+                self.tts.speak(question)
+                if self.mic is not None and source == "voice":
+                    self._followup_after_tts = True
+                return
 
-        result = validate(parsed)
-        self.gui.emit("validation", state=result.state.value, reason=result.reason, action=result.action)
+            if parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45:
+                fb = fallback_text(parsed.language, text)
+                self.gui.emit(
+                    "validation",
+                    state=ValidationState.BLOCKED.value,
+                    reason=fb,
+                    action="(blocked — raw voice is never a command)",
+                )
+                self._log(f"Unmapped: {text!r}", "warn")
+                self._ui("result", f"“{text}” is not a command I know.", "bad")
+                self.tts.speak(fb)
+                return
 
-        if result.state in (ValidationState.BLOCKED, ValidationState.ERROR):
-            label = "BLOCKED" if result.state == ValidationState.BLOCKED else "ERROR"
-            self._log(f"{label} {parsed.intent.value}: {result.reason}", "bad")
-            self._ui("result", f"Blocked: {result.reason}", "bad")
-            self.tts.speak(result.reason)
-            return
+            result = validate(parsed)
+            self.gui.emit("validation", state=result.state.value, reason=result.reason, action=result.action)
 
-        if result.state == ValidationState.NEEDS_CONFIRM:
-            self._pending = (parsed, result)
-            self._pending_at = time.monotonic()
-            target = result.resolved_path.name if result.resolved_path else "that item"
-            self.gui.emit("confirm_ready", ready=True)
-            self._log(f"PENDING DELETE {target}", "warn")
-            self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
-            self.tts.speak(f"Delete {target}? Say confirm or cancel.")
-            if self.mic is not None:
-                self._followup_after_tts = True
-            return
+            if result.state in (ValidationState.BLOCKED, ValidationState.ERROR):
+                label = "BLOCKED" if result.state == ValidationState.BLOCKED else "ERROR"
+                self._log(f"{label} {parsed.intent.value}: {result.reason}", "bad")
+                self._ui("result", f"Blocked: {result.reason}", "bad")
+                self.tts.speak(result.reason)
+                return
 
-        self._run_validated(parsed, result)
+            if result.state == ValidationState.NEEDS_CONFIRM:
+                self._pending = (parsed, result)
+                self._pending_at = time.monotonic()
+                target = result.resolved_path.name if result.resolved_path else "that item"
+                self.gui.emit("confirm_ready", ready=True)
+                self._log(f"PENDING DELETE {target}", "warn")
+                self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
+                self.tts.speak(f"Delete {target}? Say confirm or cancel.")
+                if self.mic is not None:
+                    self._followup_after_tts = True
+                return
+
+            self._run_validated(parsed, result)
+            if index + 1 < len(commands):
+                slots = ", ".join(f"{k}={v}" for k, v in commands[index + 1].slots.items())
+                self.gui.emit(
+                    "intent",
+                    intent=commands[index + 1].intent.value,
+                    confidence=commands[index + 1].confidence,
+                    slots=slots,
+                )
 
     def _run_pending_delete(self) -> None:
         if not self._pending:
@@ -686,6 +820,56 @@ class KernelSounder:
                     logging.warning("Monitor error: %s", exc)
             self._stop.wait(MONITOR_INTERVAL_SEC)
 
+    def _trigger_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                for trig in self.triggers.poll():
+                    self._on_trigger(trig.action, trig.id)
+            except Exception as exc:
+                logging.warning("Trigger poll error: %s", exc)
+            self._stop.wait(TRIGGER_POLL_SEC)
+
+    def _on_trigger(self, text: str, trigger_id: str) -> None:
+        """Run a trigger action through the same SAFE-only gate as spoken commands."""
+        if self._state != "idle" or self._busy.locked() or self.tts.is_busy():
+            logging.info("trigger %s deferred: assistant busy", trigger_id)
+            return
+        prepared = prepare_action(text)
+        if prepared.kind == "skip":
+            logging.info("trigger %s skipped: %s", trigger_id, prepared.skip_reason)
+            self._log(f"trigger {trigger_id} skipped: {prepared.skip_reason}", "warn")
+            return
+        if not self._busy.acquire(blocking=False):
+            logging.info("trigger %s deferred: busy lock", trigger_id)
+            return
+        try:
+            logging.info("trigger %s fired: %s", trigger_id, text)
+            self._log(f"trigger {trigger_id}: {text}", "info")
+            if prepared.kind == "speak":
+                self.gui.emit("status", text=prepared.speak_text)
+                self._ui("result", prepared.speak_text, "ok")
+                self.tts.speak(prepared.speak_text)
+                return
+            assert prepared.parsed is not None and prepared.result is not None
+            slots = ", ".join(f"{k}={v}" for k, v in prepared.parsed.slots.items())
+            self.gui.emit(
+                "intent",
+                intent=prepared.parsed.intent.value,
+                confidence=prepared.parsed.confidence,
+                slots=slots,
+            )
+            self.gui.emit(
+                "validation",
+                state=prepared.result.state.value,
+                reason=prepared.result.reason,
+                action=prepared.result.action,
+            )
+            self._run_validated(prepared.parsed, prepared.result)
+        except Exception:
+            logging.exception("trigger %s failed", trigger_id)
+        finally:
+            self._busy.release()
+
 
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} — hands-free voice layer")
@@ -702,7 +886,15 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="save rejected wake triggers locally for retraining")
     parser.add_argument("--stt", choices=("whisper", "google"), default=STT_BACKEND)
     parser.add_argument("--whisper-model", default=WHISPER_MODEL, help="tiny.en, base.en, small.en")
+    parser.add_argument(
+        "--language",
+        choices=("auto", "en", "ar"),
+        default=STT_LANGUAGE,
+        help="speech mode: auto bilingual router, english-only, or arabic-only",
+    )
     parser.add_argument("--mute", action="store_true", help="no spoken replies")
+    parser.add_argument("--no-triggers", action="store_true",
+                        help="disable local folder/time/app triggers")
     parser.add_argument("--mic", default=MIC_DEVICE, help="input device index or name")
     parser.add_argument("--list-mics", action="store_true", help="print input devices and exit")
     parser.add_argument("--install-autostart", action="store_true", help="start at login")

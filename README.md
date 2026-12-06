@@ -143,9 +143,43 @@ python kernal_sounder.py --install-autostart      # --remove-autostart to undo
 | `--wake-model hey_jarvis_v0.1.onnx --wake-phrase "Hey Jarvis"` | use another wake word |
 | `--whisper-model base.en` | more accurate, ~2x slower |
 | `--stt google` | old cloud recognizer (needs internet) |
+| `KS_STT_LANGUAGE=auto` / `--language auto\|en\|ar` | speech mode: `auto` dual router, locked `en`, or locked `ar` (voice: “switch to arabic/english”, “حول للعربي/للانجليزي”; dashboard EN/AR/Auto) |
+| `KS_WHISPER_MODEL_EN=base.en` | English STT leg (default `base.en`; use `small.en` for max accuracy) |
+| `KS_WHISPER_MODEL=base` | Arabic STT leg (default multilingual `base`; optional Egyptian: `moeshawky/faster-whisper-small-egyptian-arabic`) |
+| `KS_WHISPER_BEAM=5` | beam search width (higher = more accurate, slower) |
+| `KS_STT=whisper` | STT backend (`whisper` offline default, or `google`) |
 | `--mic 3`, `--list-mics` | choose the input device |
 | `--mute` | no spoken replies |
+| `--no-triggers` / `KS_TRIGGERS=0` | disable local folder/time/app triggers |
+| `KS_TRIGGER_POLL=3` | trigger poll interval in seconds (default 3) |
 | `KS_VOICE=Mark` | reply voice. Windows: Zira (default) / Mark / David, newer OneCore voices first. Linux: `mb-us1` (MBROLA, default) or any espeak voice |
+
+Arabic input (Egyptian + MSA phrases) works in `KS_STT_LANGUAGE=auto` (dual router) or `ar`. The wake word and TTS stay English in this build; only recognition, normalization, and NLU understand Arabic.
+
+## Local triggers (`triggers.json`)
+
+Optional event hooks that reuse the same `parse_command` → `validate` → execute path as voice. Actions are data only — never code, never a shell.
+
+Edit them from the UI: dashboard **Triggers** button, or pill menu → **Triggers…** (saves `triggers.json` and reloads live). You can still edit the JSON by hand if you prefer.
+
+Schema (JSON has no comments; see the committed `triggers.json` example):
+
+| Field | Applies to | Meaning |
+| --- | --- | --- |
+| `id` | all | unique name for logs |
+| `type` | all | `folder`, `time`, or `app` |
+| `action` | all | `speak:<text>` **or** a normal command string (e.g. `show cpu ram and disk usage`) |
+| `cooldown_sec` | all | minimum seconds between fires (default 60) |
+| `enabled` | all | optional, default true |
+| `path` | folder | directory to watch (`~` expanded); skipped at load if missing |
+| `pattern` | folder | glob, default `*` (e.g. `*.pdf`) |
+| `event` | folder | `created` (default) or `modified` |
+| `at` | time | `HH:MM` local time |
+| `days` | time | `mon`..`sun`; empty / omitted = every day |
+| `process` | app | process name (`chrome.exe` or `chrome`) |
+| `event` | app | `opened` (default) or `closed` |
+
+Safety: only `validate() == SAFE` actions run. `DANGEROUS`, `UNKNOWN`, and `NEEDS_CONFIRM` (including any delete) are logged and skipped — a trigger can never delete a file on its own. Existing files at startup do not fire.
 
 Right-click the pill for **Talk now / Open dashboard / Quit**. Drag it anywhere.
 

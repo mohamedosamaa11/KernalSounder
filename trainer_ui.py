@@ -1,11 +1,5 @@
 """
-KernalSounder — "Train my voice" wizard (about 2 minutes for the user, ~30 s of CPU).
-
-1. Say the wake phrase 10 times.
-2. Read 5 ordinary sentences (your voice saying something else).
-3. 15 seconds of your room as it normally sounds.
-4. personalize.personalize() runs in the background, then the result is shown
-   and the app switches to the new model only if you press "Use it".
+KernalSounder — friendly “Teach my voice” wizard.
 """
 
 from __future__ import annotations
@@ -13,19 +7,27 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 import tkinter as tk
 from typing import Callable, Optional
 
+from gui import (
+    ACCENT,
+    BG,
+    BORDER,
+    BUTTER,
+    CORAL,
+    DANGER,
+    INK,
+    MUTED,
+    PANEL,
+    PANEL_ALT,
+    SUCCESS,
+    TEXT,
+    WARN,
+)
+from mascot import draw_nova_bot
 from personalize import OTHER_SENTENCES, EnrollSession
-
-BG = "#0d1117"
-PANEL = "#161b22"
-TEXT = "#e6edf3"
-MUTED = "#8b949e"
-ACCENT = "#58a6ff"
-SUCCESS = "#3fb950"
-WARN = "#d29922"
-DANGER = "#f85149"
 
 
 def _font(size: int, weight: str = "normal"):
@@ -33,9 +35,16 @@ def _font(size: int, weight: str = "normal"):
 
 
 class TrainerWizard:
-    def __init__(self, root: tk.Tk, *, phrase: str, begin: Callable[[EnrollSession], bool],
-                 end: Callable[[], None], train: Callable[[EnrollSession, Callable[[float, str], None]], dict],
-                 apply: Callable[[bool], None]) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        phrase: str,
+        begin: Callable[[EnrollSession], bool],
+        end: Callable[[], None],
+        train: Callable[[EnrollSession, Callable[[float, str], None]], dict],
+        apply: Callable[[bool], None],
+    ) -> None:
         self._begin, self._end, self._train, self._apply = begin, end, train, apply
         self.phrase = phrase
         self.session = EnrollSession()
@@ -44,9 +53,11 @@ class TrainerWizard:
         self._report: Optional[dict] = None
         self._error: Optional[str] = None
         self._recording = False
+        self._step_idx = 0
+        self._mood = "idle"
 
         self.win = tk.Toplevel(root)
-        self.win.title("Train my voice")
+        self.win.title("Teach Nova your voice")
         self.win.configure(bg=BG)
         self.win.resizable(False, False)
         self.win.attributes("-topmost", True)
@@ -56,90 +67,194 @@ class TrainerWizard:
         except tk.TclError:
             k = 1.0
         self._k = k
-        w, h = int(520 * k), int(360 * k)
+        w, h = int(560 * k), int(440 * k)
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
         self.win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 3}")
 
+        hero = tk.Canvas(self.win, height=int(88 * k), bg=INK, highlightthickness=0, bd=0)
+        hero.pack(fill=tk.X)
+        self._hero = hero
+        self._paint_hero()
+
+        self.dots = tk.Canvas(self.win, height=int(22 * k), bg=BG, highlightthickness=0, bd=0)
+        self.dots.pack(fill=tk.X, padx=28, pady=(10, 0))
+
         self.step = tk.Label(self.win, bg=BG, fg=MUTED, font=_font(9, "bold"))
-        self.step.pack(anchor="w", padx=24, pady=(20, 4))
-        self.title = tk.Label(self.win, bg=BG, fg=TEXT, font=_font(17, "bold"), wraplength=int(470 * k),
-                              justify="left")
-        self.title.pack(anchor="w", padx=24)
-        self.body = tk.Label(self.win, bg=BG, fg=TEXT, font=_font(10), wraplength=int(470 * k), justify="left")
-        self.body.pack(anchor="w", padx=24, pady=(8, 10))
-        self.meter = tk.Canvas(self.win, height=int(14 * k), bg=PANEL, highlightthickness=0, bd=0)
-        self.meter.pack(fill=tk.X, padx=24, pady=(4, 6))
-        self.status = tk.Label(self.win, bg=BG, fg=ACCENT, font=_font(10, "bold"))
-        self.status.pack(anchor="w", padx=24)
+        self.step.pack(anchor="w", padx=28, pady=(8, 2))
+        self.title = tk.Label(
+            self.win, bg=BG, fg=TEXT, font=_font(18, "bold"),
+            wraplength=int(500 * k), justify="left",
+        )
+        self.title.pack(anchor="w", padx=28)
+        self.body = tk.Label(
+            self.win, bg=BG, fg=MUTED, font=_font(11),
+            wraplength=int(500 * k), justify="left",
+        )
+        self.body.pack(anchor="w", padx=28, pady=(8, 8))
+
+        self.meter = tk.Canvas(self.win, height=int(16 * k), bg=PANEL, highlightthickness=0, bd=0)
+        self.meter.pack(fill=tk.X, padx=28, pady=(2, 6))
+        self.status = tk.Label(self.win, bg=BG, fg=ACCENT, font=_font(11, "bold"))
+        self.status.pack(anchor="w", padx=28)
 
         buttons = tk.Frame(self.win, bg=BG)
-        buttons.pack(side=tk.BOTTOM, fill=tk.X, padx=24, pady=20)
-        self.secondary = self._button(buttons, "Cancel", self.close, MUTED)
+        buttons.pack(side=tk.BOTTOM, fill=tk.X, padx=28, pady=22)
+        self.secondary = self._ghost(buttons, "Maybe later", self.close)
         self.secondary.pack(side=tk.LEFT)
-        self.primary = self._button(buttons, "Start", self._start_phrases, ACCENT)
+        self.primary = self._filled(buttons, "Let's go!", self._start_phrases, ACCENT)
         self.primary.pack(side=tk.RIGHT)
         self._intro()
 
-    def _button(self, parent, text, command, color) -> tk.Button:
-        return tk.Button(parent, text=text, command=command, bg=PANEL, fg=color, activebackground="#30363d",
-                         activeforeground=color, relief=tk.FLAT, font=_font(10, "bold"), padx=16, pady=8,
-                         cursor="hand2", bd=0, highlightthickness=0)
+    def _paint_hero(self) -> None:
+        c = self._hero
+        c.delete("all")
+        w = int(560 * self._k)
+        h = int(88 * self._k)
+        c.create_rectangle(0, 0, w, h, fill=INK, outline="")
+        c.create_oval(-30, -40, 160, 120, fill="#122018", outline="")
+        draw_nova_bot(
+            c, 54, h / 2 + 2, scale=1.05 * self._k,
+            mood=self._mood, blink_phase=time.monotonic(), tags=("bot",),
+        )
+        c.create_text(
+            108, 30, text="Teach Nova your voice", anchor="w",
+            fill=TEXT, font=_font(15, "bold"),
+        )
+        c.create_text(
+            108, 54, text="~2 minutes · stays on this PC · no cloud",
+            anchor="w", fill=MUTED, font=_font(9),
+        )
 
-    def _set(self, step: str, title: str, body: str = "", status: str = "", status_color: str = ACCENT) -> None:
+    def _paint_dots(self, active: int) -> None:
+        c = self.dots
+        c.delete("all")
+        labels = ("Say it", "Not it", "Room", "Learn")
+        x = 8
+        for i, label in enumerate(labels):
+            color = ACCENT if i == active else (SUCCESS if i < active else PANEL_ALT)
+            c.create_oval(x, 4, x + 12, 16, fill=color, outline="")
+            c.create_text(
+                x + 20, 10, text=label, anchor="w",
+                fill=TEXT if i == active else MUTED, font=_font(8, "bold"),
+            )
+            x += 90
+
+    def _ghost(self, parent, text, command) -> tk.Button:
+        return tk.Button(
+            parent, text=text, command=command, bg=PANEL, fg=MUTED,
+            activebackground=BORDER, activeforeground=TEXT, relief=tk.FLAT,
+            font=_font(10, "bold"), padx=14, pady=9, cursor="hand2", bd=0,
+        )
+
+    def _filled(self, parent, text, command, fill) -> tk.Button:
+        return tk.Button(
+            parent, text=text, command=command, bg=fill, fg=INK,
+            activebackground=fill, activeforeground=INK, relief=tk.FLAT,
+            font=_font(11, "bold"), padx=18, pady=10, cursor="hand2", bd=0,
+        )
+
+    def _set(
+        self,
+        step: str,
+        title: str,
+        body: str = "",
+        status: str = "",
+        status_color: str = ACCENT,
+        dot: int = 0,
+        mood: str = "idle",
+    ) -> None:
         self.step.configure(text=step)
         self.title.configure(text=title)
         self.body.configure(text=body)
         self.status.configure(text=status, fg=status_color)
+        self._step_idx = dot
+        self._mood = mood
+        self._paint_dots(dot)
+        self._paint_hero()
 
     def _bar(self, fraction: float, color: str = ACCENT) -> None:
         self.meter.delete("all")
         width = max(1, self.meter.winfo_width())
-        self.meter.create_rectangle(0, 0, int(width * max(0.0, min(1.0, fraction))), int(14 * self._k),
-                                    fill=color, outline="")
+        h = int(16 * self._k)
+        self.meter.create_rectangle(0, 0, width, h, fill=PANEL, outline="")
+        self.meter.create_rectangle(
+            0, 0, int(width * max(0.0, min(1.0, fraction))), h, fill=color, outline="",
+        )
 
     def _intro(self) -> None:
-        self._set("TRAIN MY VOICE", f"Teach me how you say “{self.phrase}”",
-                  "About two minutes, three short steps:\n"
-                  f"  1. Say “{self.phrase}” {self.session.target} times.\n"
-                  f"  2. Read {len(OTHER_SENTENCES)} short sentences.\n"
-                  f"  3. Stay quiet for {int(self.session.background_sec)} seconds.\n\n"
-                  "Then I adapt the wake word to your voice and room (about 30 seconds). "
-                  "Your recordings stay on this computer.")
-        self.primary.configure(text="Start", command=self._start_phrases, state=tk.NORMAL)
+        self._set(
+            "QUICK TOUR",
+            f"Help Nova recognize “{self.phrase}”",
+            f"Three easy bits:\n"
+            f"  1. Say “{self.phrase}” {self.session.target} times (mix it up a little).\n"
+            f"  2. Read {len(OTHER_SENTENCES)} normal sentences — so Nova knows what isn't the wake word.\n"
+            f"  3. Sit quiet for {int(self.session.background_sec)} seconds so Nova learns your room.\n\n"
+            "Then Nova practices for ~30 seconds. You choose whether to switch.",
+            "Ready when you are ♪",
+            ACCENT,
+            dot=0,
+            mood="idle",
+        )
+        self.primary.configure(text="Let's go!", command=self._start_phrases, state=tk.NORMAL)
+        self.secondary.configure(text="Maybe later", command=self.close, state=tk.NORMAL)
 
     def _start_phrases(self) -> None:
         if not self._recording:
             if not self._begin(self.session):
-                self._set("TRAIN MY VOICE", "No microphone", "I need a working microphone for this.", "",
-                          DANGER)
+                self._set(
+                    "UH OH",
+                    "No microphone found",
+                    "Plug in a mic (or allow mic access), then try again.",
+                    "",
+                    DANGER,
+                    mood="bad",
+                )
                 return
             self._recording = True
         self.session.start_phrases()
-        self.primary.configure(text="Next", state=tk.DISABLED)
+        self.primary.configure(text="…", state=tk.DISABLED)
         self._poll()
 
     def _poll(self) -> None:
         s = self.session
         if s.mode == "phrases":
-            self._set("STEP 1 OF 3", f"Say “{self.phrase}”",
-                      "Speak naturally. Vary it a little: louder, softer, faster, slower.",
-                      f"{len(s.clips)} / {s.target}    {s.message}")
-            self._bar(s.level)
+            self._set(
+                "STEP 1 · SAY THE MAGIC WORDS",
+                f"Say “{self.phrase}”",
+                "Speak like you normally would. Louder, softer, faster, slower — all good.",
+                f"{len(s.clips)} / {s.target}   {s.message}",
+                ACCENT if "✓" not in s.message else SUCCESS,
+                dot=0,
+                mood="listening",
+            )
+            self._bar(s.level, ACCENT)
         elif s.mode == "phrases_done":
             s.start_sentences()
         elif s.mode == "sentences":
             idx = min(len(s.others), len(OTHER_SENTENCES) - 1)
-            self._set("STEP 2 OF 3", f"Say: “{OTHER_SENTENCES[idx]}”",
-                      "These teach me what is NOT the wake phrase in your voice.",
-                      f"{len(s.others)} / {len(OTHER_SENTENCES)}    {s.message}")
-            self._bar(s.level)
+            self._set(
+                "STEP 2 · SAY SOMETHING ELSE",
+                f"Say: “{OTHER_SENTENCES[idx]}”",
+                "These are NOT the wake phrase — they teach Nova what to ignore.",
+                f"{len(s.others)} / {len(OTHER_SENTENCES)}   {s.message}",
+                BUTTER if "✓" not in s.message else SUCCESS,
+                dot=1,
+                mood="listening",
+            )
+            self._bar(s.level, WARN)
         elif s.mode == "sentences_done":
             s.start_background()
         elif s.mode == "background":
-            self._set("STEP 3 OF 3", "Stay quiet for a moment",
-                      "Let the room sound as it usually does (fan, TV or music is fine).",
-                      f"{int(s.background_progress * s.background_sec)} / {int(s.background_sec)} s")
-            self._bar(s.background_progress, SUCCESS)
+            self._set(
+                "STEP 3 · ROOM VIBES",
+                "Stay quiet for a moment",
+                "Fan, AC, soft music — leave the room sounding normal. Don't talk.",
+                f"{int(s.background_progress * s.background_sec)} / {int(s.background_sec)} seconds",
+                CORAL,
+                dot=2,
+                mood="thinking",
+            )
+            self._bar(s.background_progress, CORAL)
         elif s.mode == "background_done":
             self._stop_recording()
             self._start_training()
@@ -155,12 +270,21 @@ class TrainerWizard:
     def _start_training(self) -> None:
         self.primary.configure(state=tk.DISABLED)
         self.secondary.configure(state=tk.DISABLED)
-        self._set("ADAPTING", "Learning your voice…", "This takes about half a minute. "
-                  "You can keep using the computer.")
+        self._set(
+            "NOVA IS PRACTICING",
+            "Learning your voice…",
+            "About half a minute. Keep using your computer — this stays on this PC.",
+            "Warming up…",
+            ACCENT,
+            dot=3,
+            mood="thinking",
+        )
 
         def work() -> None:
             try:
-                self._report = self._train(self.session, lambda p, m: setattr(self, "_progress", (p, m)))
+                self._report = self._train(
+                    self.session, lambda p, m: setattr(self, "_progress", (p, m))
+                )
             except Exception as exc:
                 logging.exception("Personalization failed")
                 self._error = str(exc)
@@ -171,13 +295,22 @@ class TrainerWizard:
     def _watch_training(self) -> None:
         if self._report is None and self._error is None:
             fraction, message = self._progress
-            self.status.configure(text=message, fg=ACCENT)
-            self._bar(fraction)
+            self.status.configure(text=message or "Still learning…", fg=ACCENT)
+            self._bar(fraction, ACCENT)
+            self._paint_hero()
             self._job = self.win.after(150, self._watch_training)
             return
         self.secondary.configure(state=tk.NORMAL)
         if self._error:
-            self._set("ADAPTING", "Something went wrong", self._error, "", DANGER)
+            self._set(
+                "UH OH",
+                "Something went sideways",
+                self._error,
+                "",
+                DANGER,
+                dot=3,
+                mood="bad",
+            )
             self.primary.configure(text="Close", command=self.close, state=tk.NORMAL)
             return
         self._show_result(self._report)
@@ -186,19 +319,39 @@ class TrainerWizard:
         self._bar(1.0, SUCCESS)
         lines = []
         if r.get("used_personal_model"):
-            lines.append(f"Your held-out recordings: {r['detected_before']} → "
-                         f"{r['detected_after']} of {r['held_out_clips']} detected.")
-            lines.append(f"False alarms in the checks: {r['false_before']} → {r['false_after']} "
-                         f"(threshold {r['threshold']:.2f}).")
+            lines.append(
+                f"Wake word checks: {r['detected_before']} → "
+                f"{r['detected_after']} of {r['held_out_clips']} caught."
+            )
+            lines.append(
+                f"False alarms: {r['false_before']} → {r['false_after']} "
+                f"(threshold {r['threshold']:.2f})."
+            )
         else:
-            lines.append("The adapted model was not better than the original, so I kept the original.")
+            lines.append(
+                "The new model wasn't clearly better, so Nova kept the original ears."
+            )
         if r.get("aliases"):
-            lines.append("The recognizer hears you as: " + ", ".join(r["aliases"]) + ". I'll accept those too.")
-        lines.append(f"Took {r.get('seconds', 0):.0f} s.")
-        title = "Ready" if (r.get("used_personal_model") or r.get("aliases")) else "Nothing to change"
-        self._set("DONE", title, "\n".join(lines), "Press “Use it” to switch now.", SUCCESS)
-        self.primary.configure(text="Use it", command=lambda: self._finish(True), state=tk.NORMAL)
-        self.secondary.configure(text="Keep the original", command=lambda: self._finish(False))
+            lines.append(
+                "Nova also hears you as: " + ", ".join(r["aliases"]) + "."
+            )
+        lines.append(f"Took {r.get('seconds', 0):.0f} seconds.")
+        improved = bool(r.get("used_personal_model") or r.get("aliases"))
+        self._set(
+            "ALL DONE",
+            "You're all set!" if improved else "Nothing big to change",
+            "\n".join(lines),
+            "Use the new ears?" if improved else "Keep the original is fine.",
+            SUCCESS,
+            dot=3,
+            mood="ok" if improved else "idle",
+        )
+        self.primary.configure(
+            text="Use new ears!", command=lambda: self._finish(True), state=tk.NORMAL,
+        )
+        self.secondary.configure(
+            text="Keep original", command=lambda: self._finish(False),
+        )
 
     def _finish(self, use: bool) -> None:
         try:

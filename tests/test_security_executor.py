@@ -64,6 +64,22 @@ class ExecutorTests(unittest.TestCase):
         self.assertTrue(execute(parsed, result).ok)
         self.assertFalse((WORKSPACE / "beta.txt").exists())
 
+    def test_create_and_open_only_creates_named_file(self):
+        ensure_workspace()
+        target = WORKSPACE / "a.txt"
+        bogus = WORKSPACE / "a.txt_and_open_it"
+        target.unlink(missing_ok=True)
+        bogus.unlink(missing_ok=True)
+
+        parsed, result = run("create file called a.txt and open it")
+        self.assertEqual(parsed.intent, Intent.CREATE_FILE)
+        self.assertEqual(parsed.slots.get("name"), "a.txt")
+        self.assertNotIn("and", parsed.slots.get("name", ""))
+        self.assertEqual(result.state, ValidationState.SAFE)
+        self.assertTrue(execute(parsed, result).ok)
+        self.assertTrue(target.is_file())
+        self.assertFalse(bogus.exists())
+
     def test_folder_must_be_empty(self):
         ensure_workspace()
         folder = WORKSPACE / "labs"

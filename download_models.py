@@ -1,11 +1,11 @@
 """
-Download the small offline models KernalSounder uses.
+Download the offline models KernalSounder uses.
 
-    python download_models.py            # wake word + whisper tiny.en
+    python download_models.py
     python download_models.py --whisper base.en
 
-Wake word: openWakeWord v0.5.1 release assets (about 4 MB).
-Speech-to-text: faster-whisper CTranslate2 weights (tiny.en is about 75 MB).
+Wake word: openWakeWord v0.5.1 release assets.
+Speech-to-text: faster-whisper CTranslate2 weights (EN + AR legs for auto).
 """
 
 from __future__ import annotations
@@ -15,7 +15,16 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from config import OWW_DIR, OWW_FEATURE_MODELS, OWW_RELEASE_URL, WAKE_MODEL, WHISPER_DIR, WHISPER_MODEL
+from config import (
+    OWW_DIR,
+    OWW_FEATURE_MODELS,
+    OWW_RELEASE_URL,
+    WAKE_MODEL,
+    WHISPER_DIR,
+    WHISPER_MODEL,
+    WHISPER_MODEL_AR_FALLBACK,
+    WHISPER_MODEL_EN,
+)
 
 PRETRAINED_WAKE_MODELS = (
     "hey_jarvis_v0.1.onnx",
@@ -53,29 +62,47 @@ def download_wake_models(extra: str) -> None:
 
 
 def download_whisper(model: str) -> None:
-    target = WHISPER_DIR / model
-    print("Whisper model ->", target)
-    if (target / "model.bin").is_file():
+    target = WHISPER_DIR / model.replace("/", "--")
+    print("Whisper model ->", model)
+    # HuggingFace cache under download_root may already have it.
+    cache_hit = list(WHISPER_DIR.glob(f"models--*--{model.replace('/', '--')}/**/model.bin"))
+    if (WHISPER_DIR / model / "model.bin").is_file() or cache_hit:
         print(f"  ok      {model}")
         return
     from faster_whisper.utils import download_model
 
-    download_model(model, output_dir=str(target))
+    download_model(model, output_dir=str(WHISPER_DIR / model.replace("/", "--")),
+                   local_files_only=False)
+    # Also allow hub-style cache via download_root used at runtime.
+    try:
+        from faster_whisper import WhisperModel
+
+        WhisperModel(model, device="cpu", compute_type="int8", download_root=str(WHISPER_DIR))
+    except Exception:
+        pass
     print(f"  ok      {model}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--whisper", default=WHISPER_MODEL, help="tiny.en (default), base.en, small.en ...")
+    parser.add_argument("--whisper", default="", help="extra whisper id to download (optional)")
     parser.add_argument("--skip-whisper", action="store_true")
     args = parser.parse_args()
 
     download_wake_models(WAKE_MODEL)
     if not args.skip_whisper:
-        try:
-            download_whisper(args.whisper)
-        except Exception as exc:
-            print(f"  failed  whisper {args.whisper}: {exc}")
+        models = []
+        for name in (WHISPER_MODEL_EN, WHISPER_MODEL, WHISPER_MODEL_AR_FALLBACK, args.whisper):
+            if name and name not in models:
+                models.append(name)
+        failed = 0
+        for model in models:
+            try:
+                download_whisper(model)
+            except Exception as exc:
+                print(f"  failed  whisper {model}: {exc}")
+                failed += 1
+        if failed == len(models):
             return 1
     print("Models ready.")
     return 0
