@@ -103,7 +103,16 @@ class WakeWordDetector:
 
         self.model_path = model_path
         self.name = model_path.stem
-        self.threshold = float(threshold) if threshold is not None else float(self.meta.get("threshold", 0.5))
+        from config import WAKE_PERSONAL_MAX_THRESHOLD, WAKE_THRESHOLD
+
+        raw_threshold = (
+            float(threshold) if threshold is not None
+            else float(self.meta.get("threshold", WAKE_THRESHOLD))
+        )
+        # Personalized models often bake in 0.9+ thresholds that never fire live.
+        if "_personal" in model_path.stem or self.meta.get("personalized"):
+            raw_threshold = min(raw_threshold, float(WAKE_PERSONAL_MAX_THRESHOLD))
+        self.threshold = raw_threshold
 
         self._initial_features = self._embed_clip(_pseudo_noise(16000 * 4))
         self.reset()

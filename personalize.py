@@ -262,7 +262,15 @@ def personalize(name: str, phrase: str, positives: Sequence[np.ndarray], backgro
         return out
 
     neg_before, neg_after = neg_maxima(params0), neg_maxima(params)
-    threshold = min(0.97, max(0.5, (max(neg_after) + 0.02) if neg_after else 0.5))
+    # Cap live threshold — values like 0.95 make "Hey Nova" feel dead in real rooms.
+    from config import WAKE_PERSONAL_MAX_THRESHOLD
+
+    neg_floor = (max(neg_after) + 0.03) if neg_after else 0.5
+    pos_p20 = float(np.percentile(after, 20)) if after else 0.7
+    threshold = min(
+        float(WAKE_PERSONAL_MAX_THRESHOLD),
+        max(0.40, min(neg_floor, max(0.40, pos_p20 - 0.05))),
+    )
     recall_before = int(sum(s >= 0.5 for s in before))
     recall_after = int(sum(s >= threshold for s in after))
     false_before = int(sum(s >= 0.5 for s in neg_before))
