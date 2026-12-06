@@ -105,8 +105,8 @@ CAPTURE_START_TIMEOUT_SEC = _env_float("KS_CAPTURE_START", 12.0)
 CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.85)
 CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 8.0)
 CAPTURE_MIN_SPEECH_SEC = 0.25
-# Load the tiny STT model in the background after startup so the first wake is ready.
-STT_PREWARM = _env_bool("KS_STT_PREWARM", True)
+# Background STT warm. Off on Linux VMs so startup stays light (loads on first listen).
+STT_PREWARM = _env_bool("KS_STT_PREWARM", not IS_LINUX)
 
 # --- Speech-to-text -----------------------------------------------------------
 # whisper = offline faster-whisper (default) · google = SpeechRecognition cloud API

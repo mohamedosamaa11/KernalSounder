@@ -280,7 +280,10 @@ class KernelSounder:
         self.gui.emit("show_dashboard")
 
     def set_speech_language(self, mode: str, *, announce: bool = True) -> None:
-        """Switch STT/NLU mode: auto | en | ar (voice, dashboard, or overlay)."""
+        """Switch STT/NLU mode: auto | en | ar (voice, dashboard, or overlay).
+
+        Instant — does not load Whisper on the UI thread (that froze Ubuntu VMs).
+        """
         try:
             applied = self.stt.set_language(mode)
         except Exception as exc:
@@ -357,7 +360,10 @@ class KernelSounder:
                 threading.Thread(target=self._prewarm_stt, name="ks-stt-warm", daemon=True).start()
             else:
                 self.gui.emit("status", text="Ready. Say the wake word or press Talk.")
-            if LAZY_APP_CATALOG and not self._apps_ready:
+            # Windows can scan apps early; Linux .desktop walks stall weak VMs — wait for open.
+            from config import IS_LINUX
+
+            if LAZY_APP_CATALOG and not self._apps_ready and not IS_LINUX:
                 threading.Thread(
                     target=self._ensure_app_catalog,
                     name="ks-apps-bg",
@@ -365,6 +371,11 @@ class KernelSounder:
                 ).start()
         if self.stt.last_error:
             self._log(self.stt.last_error, "warn")
+            if "faster-whisper" in (self.stt.last_error or "").lower():
+                self.gui.emit(
+                    "status",
+                    text="Install speech: pip install -r requirements.txt",
+                )
         if self.tts.last_error:
             self._log(self.tts.last_error, "warn")
         isa = os.environ.get("CT2_FORCE_CPU_ISA", "auto")
@@ -591,7 +602,10 @@ class KernelSounder:
         except Exception as exc:
             self._state = "idle"
             self.gui.emit("listen", active=False)
-            self._ui("result", f"Speech model failed: {exc}", "warn")
+            msg = str(exc)
+            if "faster-whisper" in msg.lower() or "faster_whisper" in msg.lower():
+                msg = "Install speech engine: pip install -r requirements.txt"
+            self._ui("result", msg, "warn")
             return
         if self._stop.is_set():
             self._state = "idle"

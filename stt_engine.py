@@ -110,6 +110,20 @@ def _looks_like_prompt_echo(text: str, prompt: str = STT_VOCAB_PROMPT) -> bool:
     return joined in prompt_words or joined in base_words
 
 
+def _faster_whisper_available() -> bool:
+    try:
+        import faster_whisper  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+_FASTER_WHISPER_HINT = (
+    "faster-whisper is not installed. In the app venv run: "
+    "pip install -r requirements.txt"
+)
+
+
 def _skip_pyav() -> None:
     """faster-whisper imports PyAV (FFmpeg) only to decode audio files; we pass raw
     arrays, so a placeholder module saves ~10 MB of RAM. Real PyAV wins if loaded."""
@@ -262,27 +276,28 @@ class STTEngine:
         self._prompt = self._build_prompt(self._prompt_language())
 
     def set_language(self, language: str) -> str:
-        """Switch speech mode to auto|en|ar. Loads models lazily as needed."""
+        """Switch speech mode to auto|en|ar instantly — never load models here.
+
+        Model download/load happens on the next listen (ensure_for_listen). Loading
+        on the Tk click used to freeze Ubuntu VMs and blow up if faster-whisper
+        was missing.
+        """
         mode = (language or "auto").strip().lower()
         if mode not in {"auto", "en", "ar"}:
             mode = "auto"
         previous = self.language
         self.language = mode
-        if self.backend == "whisper" and self.ready.is_set():
-            try:
-                self._ensure_models_for_mode(mode)
-            except Exception as exc:
-                self.language = previous
-                raise RuntimeError(f"Could not switch speech language: {exc}") from exc
+        if mode in {"auto", "ar"}:
+            self.bilingual = True
         self._prompt = self._build_prompt(self._prompt_language())
         _LOG.info("STT language mode set to %s (was %s)", mode, previous)
         return mode
 
     def _ensure_models_for_mode(self, mode: str) -> None:
-        """Load only what the mode needs. Auto defers until first utterance."""
+        """Load only what the mode needs (called from listen / prewarm, not UI)."""
         if mode == "auto":
-            # Multilingual stays lazy — first Arabic/auto utterance loads it.
             self.bilingual = True
+            # Keep lazy until ensure_for_listen / first utterance.
             return
         if mode == "ar":
             self._ensure_multilingual(reason="language=ar")
@@ -344,10 +359,25 @@ class STTEngine:
             if not self.ready.is_set() and not self.load():
                 raise RuntimeError(self.last_error or "Speech recognition is unavailable.")
             return
-        if self.language == "en":
-            self._ensure_english(reason="pre-listen")
-        else:
-            self._ensure_multilingual(reason="pre-listen")
+        if not _faster_whisper_available():
+            if self._google_available():
+                self.backend = "google"
+                self.ready.set()
+                _LOG.warning("%s — falling back to Google speech", _FASTER_WHISPER_HINT)
+                return
+            raise RuntimeError(_FASTER_WHISPER_HINT)
+        try:
+            if self.language == "en":
+                self._ensure_english(reason="pre-listen")
+            else:
+                self._ensure_multilingual(reason="pre-listen")
+        except ImportError as exc:
+            raise RuntimeError(_FASTER_WHISPER_HINT) from exc
+        except Exception as exc:
+            msg = str(exc)
+            if "faster_whisper" in msg or "No module named" in msg:
+                raise RuntimeError(_FASTER_WHISPER_HINT) from exc
+            raise
         self.ready.set()
 
     def _ensure_english(self, reason: str = "language=en") -> None:
@@ -453,15 +483,23 @@ class STTEngine:
             if self.ready.is_set():
                 return True
             if self.backend == "whisper":
-                try:
-                    self._load_whisper()
-                except Exception as exc:
-                    self.last_error = f"Offline speech model failed to load: {exc}"
+                if not _faster_whisper_available():
+                    self.last_error = _FASTER_WHISPER_HINT
                     if self._google_available():
                         self.backend = "google"
                         self.last_error += " Falling back to Google speech."
                     else:
                         return False
+                else:
+                    try:
+                        self._load_whisper()
+                    except Exception as exc:
+                        self.last_error = f"Offline speech model failed to load: {exc}"
+                        if self._google_available():
+                            self.backend = "google"
+                            self.last_error += " Falling back to Google speech."
+                        else:
+                            return False
             elif not self._google_available():
                 self.last_error = "SpeechRecognition is not installed."
                 return False
@@ -499,7 +537,10 @@ class STTEngine:
         return source, origin
 
     def _make_whisper(self, source: str):
-        from faster_whisper import WhisperModel
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError(_FASTER_WHISPER_HINT) from exc
 
         return WhisperModel(
             source,
