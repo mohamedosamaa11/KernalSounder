@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from typing import Callable, Dict, List, Optional
 
-from config import APP_NAME, IS_WINDOWS, RESULT_LINGER_SEC
+from config import APP_NAME, IS_WINDOWS, OVERLAY_FRAME_MS, RESULT_LINGER_SEC
 from mascot import draw_nova_bot
 
 KEY = "#010203"
@@ -36,7 +36,7 @@ TONES = {"info": TEXT, "muted": MUTED, "ok": "#6bcf7f", "bad": "#ff6b6b", "warn"
 COMPACT_W, COMPACT_H = 268, 58
 WIDE_W, WIDE_H = 640, 180
 SLOTS = 21
-FRAME_MS = 100  # ~10 fps — enough for the waveform, cheap on weak PCs
+FRAME_MS = max(80, int(OVERLAY_FRAME_MS))  # slower on Linux VMs
 
 
 def _font(size: int, weight: str = "normal"):

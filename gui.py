@@ -22,6 +22,7 @@ from config import (
     APP_VERSION,
     GUI_QUEUE_POLL_MS,
     IS_LINUX,
+    MASCOT_ANIM,
     MAX_LOG_WIDGET_LINES,
     PLATFORM_LABEL,
     WORKSPACE,
@@ -574,7 +575,11 @@ class KernelSounderGUI:
         c.create_polygon(pts, smooth=True, splinesteps=20, **kw)
 
     def _start_bot_anim(self) -> None:
-        # ~0.5 fps blink; pause entirely when the window is unfocused or hidden.
+        # Paint once. Optional blink loop is off on Linux VMs (KS_MASCOT_ANIM).
+        def paint_once() -> None:
+            self._bot_job = None
+            self._paint_bot()
+
         def tick() -> None:
             self._bot_job = None
             if not self.dashboard_visible:
@@ -594,7 +599,10 @@ class KernelSounderGUI:
         def first() -> None:
             self.bot_canvas.bind("<Configure>", lambda _e: self._paint_bot())
             self.root.bind("<FocusIn>", lambda _e: self._paint_bot())
-            tick()
+            if MASCOT_ANIM:
+                tick()
+            else:
+                paint_once()
 
         self._bot_job = self.root.after(80, first)
 

@@ -324,6 +324,32 @@ class STTEngine:
         with self._load_lock:
             self._load_multilingual_unlocked(reason)
 
+    def is_model_ready(self) -> bool:
+        """True when a decode model is already in memory (no first-utterance stall)."""
+        if self.backend != "whisper":
+            return self.ready.is_set()
+        if self.language == "auto":
+            return self._has_multilingual()
+        if self.language == "en":
+            return (
+                self._model_en is not None
+                or self._has_multilingual()
+                or (self._model is not None and _is_english_only_model(self.model_name))
+            )
+        return self._has_multilingual()
+
+    def ensure_for_listen(self) -> None:
+        """Block until the speech model can decode. Call before opening the mic window."""
+        if self.backend != "whisper":
+            if not self.ready.is_set() and not self.load():
+                raise RuntimeError(self.last_error or "Speech recognition is unavailable.")
+            return
+        if self.language == "en":
+            self._ensure_english(reason="pre-listen")
+        else:
+            self._ensure_multilingual(reason="pre-listen")
+        self.ready.set()
+
     def _ensure_english(self, reason: str = "language=en") -> None:
         """English-locked mode: prefer base.en, else multilingual locked to en."""
         with self._load_lock:

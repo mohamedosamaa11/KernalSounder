@@ -37,19 +37,21 @@ import psutil
 
 from config import (
     APP_NAME,
+    CAPTURE_START_TIMEOUT_SEC,
     CONFIRM_TIMEOUT_SEC,
     EARCON,
     IDLE_STATS_SEC,
+    LAZY_APP_CATALOG,
     LOG_FILE,
     MIC_DEVICE,
     MONITOR_INTERVAL_SEC,
     SHOW_IDLE_PILL,
     STT_BACKEND,
     STT_LANGUAGE,
+    STT_PREWARM,
     TRIGGER_POLL_SEC,
     TRIGGERS_ENABLED,
     TRIGGERS_FILE,
-    LAZY_APP_CATALOG,
     WAKE_COOLDOWN_SEC,
     WAKE_ENABLED,
     WAKE_ENERGY_MIN,
@@ -350,11 +352,38 @@ class KernelSounder:
             self._log(report, "info")
             self._log(f"Speech recognition ready: {self.stt.describe()} "
                       f"({time.monotonic() - started:.1f}s)", "ok")
-            self.gui.emit("status", text="Ready. Say the wake word or press Talk.")
+            if STT_PREWARM and self.stt.backend == "whisper" and not self.stt.is_model_ready():
+                self.gui.emit("status", text="Warming speech model… say Hey Nova when Ready.")
+                threading.Thread(target=self._prewarm_stt, name="ks-stt-warm", daemon=True).start()
+            else:
+                self.gui.emit("status", text="Ready. Say the wake word or press Talk.")
+            if LAZY_APP_CATALOG and not self._apps_ready:
+                threading.Thread(
+                    target=self._ensure_app_catalog,
+                    name="ks-apps-bg",
+                    daemon=True,
+                ).start()
         if self.stt.last_error:
             self._log(self.stt.last_error, "warn")
         if self.tts.last_error:
             self._log(self.tts.last_error, "warn")
+        isa = os.environ.get("CT2_FORCE_CPU_ISA", "auto")
+        self._log(f"CPU decode ISA: {isa} (set KS_CT2_ISA=GENERIC only if AVX crashes).", "info")
+
+    def _prewarm_stt(self) -> None:
+        """Load the deferred Whisper model so the first wake does not burn the listen window."""
+        try:
+            self._log("Warming speech model in background…", "info")
+            t0 = time.monotonic()
+            self.stt.ensure_for_listen()
+            self._log(
+                f"Speech model warm: {self.stt.describe()} ({time.monotonic() - t0:.1f}s)",
+                "ok",
+            )
+            self.gui.emit("status", text="Ready. Say the wake word or press Talk.")
+        except Exception as exc:
+            self._log(f"Speech warm failed: {exc}", "warn")
+            self.gui.emit("status", text="Ready (model loads on first command).")
 
     def _ensure_app_catalog(self) -> None:
         if self._apps_ready:
@@ -373,7 +402,7 @@ class KernelSounder:
             self._log(f"App catalog unavailable: {exc}", "warn")
 
     def toggle_listen(self) -> None:
-        if self._state == "capture":
+        if self._state in {"capture", "warming"}:
             self.stop_from_ui()
         else:
             self.request_capture()
@@ -383,6 +412,8 @@ class KernelSounder:
             self.gui.emit("error", text="No microphone available. Type the command in the dashboard.")
             self.gui.emit("show_dashboard")
             return
+        if self._state in {"capture", "warming", "processing"}:
+            return
         self._manual.set()
 
     def finish_capture(self) -> None:
@@ -390,7 +421,7 @@ class KernelSounder:
             self._finish_now.set()
 
     def stop_from_ui(self) -> None:
-        if self._state == "capture":
+        if self._state in {"capture", "warming"}:
             self._abort_quiet = False
             self._abort.set()
         else:
@@ -405,7 +436,7 @@ class KernelSounder:
         self.submit_text("cancel", source="gui")
 
     def _quiet_abort(self) -> None:
-        if self._state == "capture":
+        if self._state in {"capture", "warming"}:
             self._abort_quiet = True
             self._abort.set()
 
@@ -439,7 +470,7 @@ class KernelSounder:
             if self._state == "capture":
                 self._capture_step(chunk)
                 continue
-            if self._state == "processing":
+            if self._state in {"processing", "warming"}:
                 continue
             if self.tts.is_busy():
                 self._wake_dirty = True
@@ -535,14 +566,57 @@ class KernelSounder:
             logging.warning("Could not save hard negative: %s", exc)
 
     def _begin_capture(self, reason: str) -> None:
-        self.recorder.reset(start_timeout=6.0 if reason == "followup" else 4.0)
+        """Open the listen window. If the STT model is still deferred, warm it first
+        so the start-timeout clock does not tick while the VM loads Whisper."""
         self._abort.clear()
         self._finish_now.clear()
+        self._abort_quiet = False
+        self._capture_reason = reason
+        if reason in {"wake", "button"} and not self.stt.is_model_ready():
+            self._state = "warming"
+            self.gui.emit("listen", active=True)
+            self._ui("thinking", "Loading speech… speak after the beep.", "muted")
+            threading.Thread(
+                target=self._warm_stt_then_listen,
+                args=(reason,),
+                name="ks-stt-ready",
+                daemon=True,
+            ).start()
+            return
+        self._start_listening(reason)
+
+    def _warm_stt_then_listen(self, reason: str) -> None:
+        try:
+            self.stt.ensure_for_listen()
+        except Exception as exc:
+            self._state = "idle"
+            self.gui.emit("listen", active=False)
+            self._ui("result", f"Speech model failed: {exc}", "warn")
+            return
+        if self._stop.is_set():
+            self._state = "idle"
+            self.gui.emit("listen", active=False)
+            return
+        if self._abort.is_set():
+            self._abort.clear()
+            self._state = "idle"
+            self.gui.emit("listen", active=False)
+            if not self._abort_quiet:
+                self._ui("idle")
+            self._abort_quiet = False
+            return
+        self._start_listening(reason)
+
+    def _start_listening(self, reason: str) -> None:
+        start_timeout = CAPTURE_START_TIMEOUT_SEC
+        if reason == "followup":
+            start_timeout = max(6.0, CAPTURE_START_TIMEOUT_SEC * 0.6)
+        self.recorder.reset(start_timeout=start_timeout)
         self._capture_reason = reason
         self._capture_t0 = time.monotonic()
         self._state = "capture"
         self.gui.emit("listen", active=True)
-        if reason == "wake" and EARCON:
+        if reason in {"wake", "button"} and EARCON:
             play_earcon("wake")
         if reason == "followup" and self._pending is not None:
             target = self._pending[1].resolved_path.name if self._pending[1].resolved_path else "it"
@@ -550,7 +624,7 @@ class KernelSounder:
         elif reason == "followup" and self._awaiting is not None:
             self._ui("listening", self._awaiting["question"], "info")
         else:
-            self._ui("listening", "Listening…", "muted")
+            self._ui("listening", "Listening… speak now.", "muted")
 
     def _capture_step(self, chunk) -> None:
         self.gui.emit("level", value=rms_level(chunk))
@@ -595,7 +669,11 @@ class KernelSounder:
                 self._awaiting = None
                 self._ui("result", "No answer, so I left it.", "muted")
             else:
-                self._ui("result", "I didn't hear a command.", "muted")
+                self._ui(
+                    "result",
+                    "I didn't hear a command. Say Hey Nova, wait for the beep, then speak.",
+                    "muted",
+                )
 
     def _handle_audio(self, audio, reason: str, capture_ms: float = 0.0) -> None:
         try:
@@ -835,8 +913,21 @@ class KernelSounder:
                 self.tts.speak(fb)
                 return
 
-            if parsed.intent in (Intent.OPEN_APP, Intent.CLOSE_APP, Intent.LIST_APPS):
+            if parsed.intent == Intent.LIST_APPS:
                 self._ensure_app_catalog()
+            elif parsed.intent in (Intent.OPEN_APP, Intent.CLOSE_APP):
+                # Whitelist apps (browser, chrome, …) launch without waiting for a
+                # full .desktop / Start-menu scan — that scan stalls weak Ubuntu VMs.
+                if self._apps_ready:
+                    pass
+                elif LAZY_APP_CATALOG:
+                    threading.Thread(
+                        target=self._ensure_app_catalog,
+                        name="ks-apps",
+                        daemon=True,
+                    ).start()
+                else:
+                    self._ensure_app_catalog()
             result = validate(parsed)
             self.gui.emit("validation", state=result.state.value, reason=result.reason, action=result.action)
 

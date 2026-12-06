@@ -248,7 +248,8 @@ def _launch_installed(entry) -> Optional[str]:
 
 
 def _usage_snapshot() -> str:
-    cpu = psutil.cpu_percent(interval=0.15)
+    # interval=0 avoids blocking the command path on weak VMs.
+    cpu = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory()
     gb = 1024 ** 3
     parts = [

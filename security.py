@@ -166,8 +166,10 @@ def resolve_any_app(spoken_app: str):
     if key in APP_WHITELIST:
         return APP_WHITELIST[key], None
     from app_catalog import CATALOG
+    from config import IS_LINUX
 
-    CATALOG.wait(5.0)
+    # Don't stall voice open/close on a cold catalog (Ubuntu VM .desktop scan).
+    CATALOG.wait(1.0 if IS_LINUX else 5.0)
     found = CATALOG.find(key)
     if found is not None:
         entry, _score = found

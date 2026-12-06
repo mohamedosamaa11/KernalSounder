@@ -61,9 +61,10 @@ WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", False)
 WAKE_VERIFY_SEC = 1.8
 WAKE_COOLDOWN_SEC = 1.5
 # Skip ONNX wake inference while the mic is quiet (biggest idle-CPU win).
-WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.028)
+WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.022 if IS_LINUX else 0.028)
 # Run wake ONNX only every Nth voiced chunk (2 = every 160 ms).
-WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 2)))
+# Linux VMs: stride 1 so "Hey Nova" is caught sooner on a contended CPU.
+WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 1 if IS_LINUX else 2)))
 OWW_DIR = MODELS_DIR / "openwakeword"
 OWW_FEATURE_MODELS = ("melspectrogram.onnx", "embedding_model.onnx")
 OWW_RELEASE_URL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/"
@@ -99,11 +100,13 @@ WAKE_WORDS_TO_STRIP = (
 
 # --- Command capture (voice activity detection) -------------------------------
 VAD_AGGRESSIVENESS = 2
-CAPTURE_START_TIMEOUT_SEC = 4.0           # wait this long for the user to start talking
-# Short defaults for weak VMs; raise KS_CAPTURE_* on a strong machine.
-CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.70)
-CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 6.0)
-CAPTURE_MIN_SPEECH_SEC = 0.30
+# Weak VMs need a long window — STT warm-up can eat several seconds after wake.
+CAPTURE_START_TIMEOUT_SEC = _env_float("KS_CAPTURE_START", 12.0)
+CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.85)
+CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 8.0)
+CAPTURE_MIN_SPEECH_SEC = 0.25
+# Load the tiny STT model in the background after startup so the first wake is ready.
+STT_PREWARM = _env_bool("KS_STT_PREWARM", True)
 
 # --- Speech-to-text -----------------------------------------------------------
 # whisper = offline faster-whisper (default) · google = SpeechRecognition cloud API
@@ -175,15 +178,22 @@ TTS_VOICE = _env("KS_VOICE", "Zira" if IS_WINDOWS else "mb-us1")
 # --- UI -----------------------------------------------------------------------
 SHOW_IDLE_PILL = _env_bool("KS_IDLE_PILL", True)
 RESULT_LINGER_SEC = 3.5
-GUI_QUEUE_POLL_MS = int(_env_float("KS_GUI_POLL_MS", 200))
-MAX_LOG_WIDGET_LINES = 120
-MONITOR_INTERVAL_SEC = _env_float("KS_MONITOR_INTERVAL", 5.0)
+# Linux VMs share a host CPU — slow the Tk paint / metrics loops hard.
+_GUI_POLL_DEFAULT = 350 if IS_LINUX else 200
+_MONITOR_DEFAULT = 12.0 if IS_LINUX else 5.0
+_OVERLAY_FRAME_DEFAULT = 160 if IS_LINUX else 100
+GUI_QUEUE_POLL_MS = int(_env_float("KS_GUI_POLL_MS", _GUI_POLL_DEFAULT))
+MAX_LOG_WIDGET_LINES = 80 if IS_LINUX else 120
+MONITOR_INTERVAL_SEC = _env_float("KS_MONITOR_INTERVAL", _MONITOR_DEFAULT)
+OVERLAY_FRAME_MS = int(_env_float("KS_OVERLAY_FRAME_MS", _OVERLAY_FRAME_DEFAULT))
+# Mascot blink loop — off on Linux (dashboard open was pinning VM CPU).
+MASCOT_ANIM = _env_bool("KS_MASCOT_ANIM", not IS_LINUX)
 # Defer scanning installed apps until first open/close (saves startup CPU/RAM).
 LAZY_APP_CATALOG = _env_bool("KS_LAZY_APPS", True)
 
 # --- Local triggers (folder / time / app) ------------------------------------
-TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", True)
-TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 8.0)
+TRIGGERS_ENABLED = _env_bool("KS_TRIGGERS", not IS_LINUX)
+TRIGGER_POLL_SEC = _env_float("KS_TRIGGER_POLL", 15.0 if IS_LINUX else 8.0)
 TRIGGERS_FILE = BASE_DIR / "triggers.json"
 # App triggers need process scans — off by default on weak PCs (folder/time stay on).
 TRIGGER_APP_ENABLED = _env_bool("KS_TRIGGER_APP", False)
