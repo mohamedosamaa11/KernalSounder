@@ -54,6 +54,8 @@ _LEAN_ENV = {
     "KMP_BLOCKTIME": "0",
     "TOKENIZERS_PARALLELISM": "false",
     "HF_HUB_DISABLE_TELEMETRY": "1",
+    # Xet downloads often stall on Ubuntu VMs; classic HF HTTP is more reliable.
+    "HF_HUB_DISABLE_XET": "1",
     "ORT_DISABLE_THREAD_AFFINITY": "1",
 }
 

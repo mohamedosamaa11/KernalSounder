@@ -542,7 +542,24 @@ class STTEngine:
         except ImportError as exc:
             raise RuntimeError(_FASTER_WHISPER_HINT) from exc
 
-        return WhisperModel(
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
+        local_dir = Path(source)
+        looks_local = local_dir.is_dir() and (local_dir / "model.bin").is_file()
+        if not looks_local:
+            cache_hit = list(WHISPER_DIR.glob(f"models--*--{str(source).replace('/', '--')}/**/model.bin"))
+            looks_local = bool(cache_hit)
+        if looks_local:
+            self._status(f"Loading speech model ({source})…")
+            print(f"STT_LOAD local source={source}", flush=True)
+        else:
+            self._status("Downloading speech model first time (~75 MB)… keep the app open.")
+            print(
+                f"STT_DOWNLOAD starting source={source} root={WHISPER_DIR} "
+                "(first run only — or run: python3 download_models.py)",
+                flush=True,
+            )
+
+        model = WhisperModel(
             source,
             device=self.device,
             compute_type=self.compute_type,
@@ -550,6 +567,8 @@ class STTEngine:
             num_workers=1,
             download_root=str(WHISPER_DIR),
         )
+        print(f"STT_LOAD ready source={source}", flush=True)
+        return model
 
     def _load_ar_model(self) -> None:
         """Load Arabic / multilingual leg, with fallback if the primary hub id fails."""
@@ -573,7 +592,8 @@ class STTEngine:
         raise RuntimeError(f"Arabic STT model failed to load: {last_exc}")
 
     def _warm(self, model, language: Optional[str]) -> None:
-        silence = np.zeros(SAMPLE_RATE // 2, dtype=np.float32)
+        # Tiny silence pass — skip on very short clips to save VM CPU; one 0.25s is enough.
+        silence = np.zeros(SAMPLE_RATE // 4, dtype=np.float32)
         list(model.transcribe(
             silence, language=language, beam_size=1, without_timestamps=True, task="transcribe",
         )[0])

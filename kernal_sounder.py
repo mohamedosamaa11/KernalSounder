@@ -586,7 +586,11 @@ class KernelSounder:
         if reason in {"wake", "button"} and not self.stt.is_model_ready():
             self._state = "warming"
             self.gui.emit("listen", active=True)
-            self._ui("thinking", "Loading speech… speak after the beep.", "muted")
+            self._ui(
+                "thinking",
+                "First-time speech download… wait for the beep (or run download_models.py).",
+                "muted",
+            )
             threading.Thread(
                 target=self._warm_stt_then_listen,
                 args=(reason,),
@@ -597,8 +601,24 @@ class KernelSounder:
         self._start_listening(reason)
 
     def _warm_stt_then_listen(self, reason: str) -> None:
+        stop_hb = threading.Event()
+
+        def _heartbeat() -> None:
+            elapsed = 0
+            while not stop_hb.wait(5.0):
+                elapsed += 5
+                self._ui(
+                    "thinking",
+                    f"Still loading speech… {elapsed}s (first download only).",
+                    "muted",
+                )
+                print(f"STT_WARM waiting… {elapsed}s", flush=True)
+
+        threading.Thread(target=_heartbeat, name="ks-stt-hb", daemon=True).start()
         try:
+            print("STT_WARM begin ensure_for_listen", flush=True)
             self.stt.ensure_for_listen()
+            print("STT_WARM done — starting listen", flush=True)
         except Exception as exc:
             self._state = "idle"
             self.gui.emit("listen", active=False)
@@ -607,6 +627,8 @@ class KernelSounder:
                 msg = "Install speech engine: pip install -r requirements.txt"
             self._ui("result", msg, "warn")
             return
+        finally:
+            stop_hb.set()
         if self._stop.is_set():
             self._state = "idle"
             self.gui.emit("listen", active=False)
