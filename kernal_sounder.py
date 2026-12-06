@@ -532,7 +532,12 @@ class KernelSounder:
                 last_wake = now
                 wake.reset()
                 speech_sec = sum(voiced) * CHUNK_SAMPLES / SAMPLE_RATE
-                if speech_sec < WAKE_SPEECH_GATE_SEC:
+                # Only apply the optional VAD gate to weak scores; strong hits are trusted.
+                if (
+                    WAKE_SPEECH_GATE_SEC > 0
+                    and score < max(wake.threshold + 0.12, 0.62)
+                    and speech_sec < WAKE_SPEECH_GATE_SEC
+                ):
                     self.gate_rejects += 1
                     logging.info("Wake %.3f ignored: only %.2fs of speech", score, speech_sec)
                     continue
@@ -1072,6 +1077,9 @@ class KernelSounder:
             pre_spoken = f"Opening {label}."
             self.gui.emit("status", text=pre_spoken)
             self._ui("result", pre_spoken, "ok")
+            logging.info("TTS speak: %r (before launch)", pre_spoken)
+            if EARCON:
+                play_earcon("ok")
             self.tts.speak(pre_spoken)
             self._await_tts()
         elif parsed.intent == Intent.CLOSE_APP:
@@ -1083,6 +1091,9 @@ class KernelSounder:
             pre_spoken = f"Closing {label}."
             self.gui.emit("status", text=pre_spoken)
             self._ui("result", pre_spoken, "ok")
+            logging.info("TTS speak: %r (before close)", pre_spoken)
+            if EARCON:
+                play_earcon("ok")
             self.tts.speak(pre_spoken)
             self._await_tts(1.6)
 

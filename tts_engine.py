@@ -214,6 +214,7 @@ class TTSEngine:
                 self._pending = 0
             return
 
+        logging.info("TTS ready: %s", getattr(self._voice, "name", type(self._voice).__name__))
         while True:
             text = self._queue.get()
             if text is None:
@@ -221,9 +222,18 @@ class TTSEngine:
             try:
                 if self._on_start:
                     self._on_start(text)
+                logging.info("TTS saying: %r", text)
                 self._voice.say(text)
+                logging.info("TTS finished: %r", text)
             except Exception as exc:
                 logging.warning("Speech output failed: %s", exc)
+                # Last-resort Windows beep so the user still hears feedback.
+                try:
+                    import winsound
+
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except Exception:
+                    pass
             finally:
                 with self._pending_lock:
                     self._pending = max(0, self._pending - 1)

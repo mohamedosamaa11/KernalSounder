@@ -65,8 +65,9 @@ WAKE_COOLDOWN_SEC = 1.5
 WAKE_ENERGY_MIN = _env_float("KS_WAKE_ENERGY", 0.012)
 # Must stay 1: openWakeWord is streaming — dropping chunks breaks detection.
 WAKE_STRIDE = max(1, int(_env_float("KS_WAKE_STRIDE", 1)))
-# Live speech gate after a wake score hits (seconds of voiced audio in the window).
-WAKE_SPEECH_GATE_SEC = _env_float("KS_WAKE_SPEECH_GATE", 0.25)
+# Extra VAD gate after a wake hit. 0 = off (the ONNX score is enough; a non-zero
+# gate was rejecting real "Hey Nova" with "only 0.00s of speech").
+WAKE_SPEECH_GATE_SEC = _env_float("KS_WAKE_SPEECH_GATE", 0.0)
 # Soft ceiling for personalized wake models (higher = "dead" wake in real rooms).
 WAKE_PERSONAL_MAX_THRESHOLD = _env_float("KS_WAKE_PERSONAL_MAX", 0.55)
 OWW_DIR = MODELS_DIR / "openwakeword"

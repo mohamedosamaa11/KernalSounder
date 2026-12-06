@@ -97,13 +97,26 @@ def play_earcon(kind: str = "wake") -> None:
         import sounddevice as sd
 
         rate = 22050
-        notes = (660.0, 990.0) if kind == "wake" else (520.0, 390.0)
+        if kind == "wake":
+            notes = (660.0, 990.0)
+        elif kind == "ok":
+            notes = (880.0, 1175.0)
+        else:
+            notes = (520.0, 390.0)
         parts = []
         for freq in notes:
-            t = np.arange(int(rate * 0.07)) / rate
+            t = np.arange(int(rate * 0.08)) / rate
             env = np.minimum(1.0, np.minimum(t, t[::-1]) * 120.0)
-            parts.append(0.18 * env * np.sin(2 * np.pi * freq * t))
-        sd.play(np.concatenate(parts).astype(np.float32), rate, blocking=False)
+            parts.append(0.22 * env * np.sin(2 * np.pi * freq * t))
+        # Block briefly for "ok" so the chime finishes before Chrome grabs audio.
+        sd.play(np.concatenate(parts).astype(np.float32), rate, blocking=(kind == "ok"))
+        return
+    except Exception:
+        pass
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_OK)
     except Exception:
         pass
 
