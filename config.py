@@ -164,9 +164,9 @@ STT_VOCAB_PROMPT = (
 
 # Balanced open/close pairs — an open-heavy prompt made Whisper hear افتح instead of اقفل.
 STT_VOCAB_PROMPT_AR = (
-    "اوامر صوتية: اقفل جوجل. افتح جوجل. اقفل google. افتح google. "
-    "اقفل كروم. افتح كروم. اقفل chrome. افتح chrome. "
-    "اقفل المتصفح. افتح المتصفح. اقفل فايرفوكس. افتح فايرفوكس. "
+    "اوامر صوتية: افتح جوجل. اقفل جوجل. افتح قوقل. افتح جوكل. "
+    "افتح google. اقفل google. افتح كروم. اقفل كروم. افتح chrome. "
+    "افتح المتصفح. اقفل المتصفح. افتح فايرفوكس. اقفل فايرفوكس. "
     "افتح اكسل. اقفل اكسل. افتح اكسيل. افتح ديسكورد. اقفل ديسكورد. "
     "اعرض الملفات. اعمل ملف اسمه notes.txt. امسح ملف report.txt. "
     "افتح التيرمينال. افتح المفكرة. اقفل المفكرة. "
@@ -279,11 +279,18 @@ SPOKEN_APP_MAP = {
     "متصفح": "browser",
     "المتصفح": "browser",
     "جوجل": "chrome",
+    "الجوجل": "chrome",
     "قوقل": "chrome",
     "حوحل": "chrome",  # common ASR misspelling of جوجل
+    "جوكل": "chrome",
+    "جوغل": "chrome",
+    "غوغل": "chrome",
+    "كوكل": "chrome",
+    "جوجيل": "chrome",
     "جوجل كروم": "chrome",
     "قوقل كروم": "chrome",
     "كروم": "chrome",
+    "الكروم": "chrome",
     "فايرفوكس": "firefox",
     "فاير فوكس": "firefox",
     "ايدج": "edge",

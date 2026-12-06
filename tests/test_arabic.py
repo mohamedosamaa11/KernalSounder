@@ -109,6 +109,14 @@ class ArabicCodeSwitchTests(unittest.TestCase):
             self.assertEqual(result.state, ValidationState.SAFE, f"{text}: {result.reason}")
             self.assertEqual(result.app_id, app_id, text)
 
+    def test_open_google_asr_misspellings(self):
+        for text in ("افتح جوكل", "افتح غوغل", "افتح كوكل", "افتح الجوجل", "افتح الكروم"):
+            parsed = parse_command(text, language="ar")
+            self.assertEqual(parsed.intent, Intent.OPEN_APP, text)
+            result = validate(parsed)
+            self.assertEqual(result.state, ValidationState.SAFE, f"{text}: {result.reason}")
+            self.assertEqual(result.app_id, "chrome", text)
+
     def test_close_google_is_not_open(self):
         for text in ("اقفل جوجل", "اقفل google", "قفل كروم", "سد المتصفح", "close google"):
             lang = "ar" if any(ch > "\u0600" for ch in text) else "en"

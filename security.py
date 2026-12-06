@@ -146,37 +146,76 @@ def resolve_workspace_path(name: str, *, must_exist: Optional[bool] = None) -> P
     return path
 
 
+def _normalize_app_key(spoken_app: str) -> str:
+    """Normalize ASR text so Arabic aliases (جوجل/جوكل/…) hit the whitelist."""
+    try:
+        from nlp_engine import match_spoken_app, normalize_speech
+
+        norm = normalize_speech(spoken_app or "")
+        hit = match_spoken_app(norm) or match_spoken_app(spoken_app or "")
+        if hit:
+            return hit
+        return norm
+    except Exception:
+        return (spoken_app or "").strip().lower()
+
+
 def resolve_app(spoken_app: str) -> str:
     """Map a spoken app phrase to a whitelisted logical app id."""
-    key = (spoken_app or "").strip().lower()
+    key = _normalize_app_key(spoken_app)
     if key in APP_WHITELIST:
         return APP_WHITELIST[key]
+    raw = (spoken_app or "").strip().lower()
+    if raw in APP_WHITELIST:
+        return APP_WHITELIST[raw]
     padded = f" {key} "
     contained = [name for name in APP_WHITELIST if f" {name} " in padded]
     if contained:
         return APP_WHITELIST[max(contained, key=len)]
+    # Fuzzy rescue for near-miss Arabic/English ASR (جوكل≈جوجل, gogle≈google).
+    try:
+        import difflib
+
+        from arabic import has_arabic
+
+        keys = [k for k in APP_WHITELIST if len(k) >= 3]
+        if has_arabic(key):
+            keys = [k for k in keys if has_arabic(k)] or keys
+        close = difflib.get_close_matches(key, keys, n=1, cutoff=0.72)
+        if close:
+            return APP_WHITELIST[close[0]]
+    except Exception:
+        pass
     raise SecurityError(f"I couldn't find an app called '{spoken_app}' on this computer.")
 
 
 def resolve_any_app(spoken_app: str):
     """Curated alias first, then any installed app. Returns (app_id, catalog_entry)."""
-    key = (spoken_app or "").strip().lower()
+    key = _normalize_app_key(spoken_app)
     if not key:
         raise SecurityError("Which app? Say open, then the app name.")
     if key in APP_WHITELIST:
         return APP_WHITELIST[key], None
+    raw = (spoken_app or "").strip().lower()
+    if raw in APP_WHITELIST:
+        return APP_WHITELIST[raw], None
+    # Prefer whitelist fuzzy before the slow catalog walk.
+    try:
+        return resolve_app(spoken_app), None
+    except SecurityError:
+        pass
     from app_catalog import CATALOG
     from config import IS_LINUX
 
     # Don't stall voice open/close on a cold catalog (Ubuntu VM .desktop scan).
     CATALOG.wait(1.0 if IS_LINUX else 5.0)
-    found = CATALOG.find(key)
+    found = CATALOG.find(key) or CATALOG.find(raw)
     if found is not None:
         entry, _score = found
         if entry.denied:
             raise SecurityError(f"{entry.name} is a system tool. I won't open it by voice.")
         return None, entry
-    return resolve_app(key), None
+    raise SecurityError(f"I couldn't find an app called '{spoken_app}' on this computer.")
 
 
 def closable_process_names(app_id: str) -> list:
