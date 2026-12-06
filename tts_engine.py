@@ -64,6 +64,12 @@ class _SapiVoice:
         return "default"
 
     def say(self, text: str) -> None:
+        # SVSFDefault (0) = synchronous. Re-assert volume each call — some apps
+        # (Chrome) change the default endpoint mid-session.
+        try:
+            self._voice.Volume = int(max(0.0, min(1.0, TTS_VOLUME)) * 100)
+        except Exception:
+            pass
         self._voice.Speak(text, 0)
 
     def stop(self) -> None:

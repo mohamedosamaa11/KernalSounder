@@ -1044,13 +1044,58 @@ class KernelSounder:
             t.get("text", ""),
         )
 
+    def _open_announce_label(self, parsed: ParsedCommand, result: ValidationResult) -> str:
+        """Human label for 'Opening …' — prefer what the user said (Google vs Chrome)."""
+        slot = (parsed.slots.get("app") or "").strip().lower()
+        if slot in {"google", "جوجل", "قوقل", "حوحل"}:
+            return "Google"
+        if result.catalog_app is not None:
+            return result.catalog_app.name
+        from executor import _friendly
+
+        return _friendly(result.app_id)
+
+    def _await_tts(self, timeout: float = 2.8) -> None:
+        """Block briefly so SAPI finishes before Chrome/Electron steal the audio device."""
+        deadline = time.monotonic() + max(0.2, timeout)
+        # Let the worker pick the sentence up.
+        time.sleep(0.05)
+        while self.tts.is_busy() and time.monotonic() < deadline:
+            time.sleep(0.04)
+
     def _run_validated(self, parsed: ParsedCommand, result: ValidationResult) -> None:
+        # Announce open/close BEFORE the app launches — Chrome steals the output device
+        # and "Opening Google" after Popen is often silent on Windows.
+        pre_spoken = ""
+        if parsed.intent == Intent.OPEN_APP:
+            label = self._open_announce_label(parsed, result)
+            pre_spoken = f"Opening {label}."
+            self.gui.emit("status", text=pre_spoken)
+            self._ui("result", pre_spoken, "ok")
+            self.tts.speak(pre_spoken)
+            self._await_tts()
+        elif parsed.intent == Intent.CLOSE_APP:
+            label = self._open_announce_label(parsed, result)
+            if result.catalog_app is not None:
+                label = result.catalog_app.name
+            elif not (parsed.slots.get("app") or "").strip():
+                label = result.close_query or "that app"
+            pre_spoken = f"Closing {label}."
+            self.gui.emit("status", text=pre_spoken)
+            self._ui("result", pre_spoken, "ok")
+            self.tts.speak(pre_spoken)
+            self._await_tts(1.6)
+
         action_t0 = time.monotonic()
         outcome: ExecutionResult = execute(parsed, result)
         action_ms = (time.monotonic() - action_t0) * 1000.0
         self._log_timing(action_ms)
         tag = "ok" if outcome.ok else "bad"
         self._log(f"{parsed.intent.value}  |  {outcome.display_command}\n{outcome.details}", tag)
+        if pre_spoken and outcome.ok:
+            # Already announced; keep UI on the pre-speak line.
+            self.gui.emit("status", text=outcome.spoken)
+            return
         self.gui.emit("status", text=outcome.spoken if outcome.ok else f"Failed: {outcome.spoken}")
         shown = outcome.spoken
         if parsed.intent == Intent.LIST_FILES and outcome.ok and outcome.details != "(empty)":
