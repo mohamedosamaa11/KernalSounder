@@ -92,8 +92,31 @@ class OfflineError(Exception):
     """No usable network connection."""
 
 
+class GeminiHTTPError(RuntimeError):
+    def __init__(self, code: int, detail: str) -> None:
+        super().__init__(f"Gemini HTTP {code}: {detail}")
+        self.code = code
+
+
+def _windows_user_env(name: str) -> str:
+    """A key saved with setx is not in the environment of programs that were already
+    running; read it from the user's saved variables (HKCU, key "Environment") instead."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return str(value or "")
+    except (ImportError, OSError):
+        return ""
+
+
 def gemini_key() -> str:
-    return (os.environ.get("KS_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    for name in ("KS_GEMINI_API_KEY", "GEMINI_API_KEY"):
+        value = os.environ.get(name) or _windows_user_env(name)
+        if value.strip():
+            return value.strip()
+    return ""
 
 
 def _wav_bytes(audio: np.ndarray) -> bytes:
@@ -116,7 +139,7 @@ def _http_json(url: str, payload: Optional[dict], key: str, timeout: float) -> d
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"Gemini HTTP {exc.code}: {detail}") from exc
+        raise GeminiHTTPError(exc.code, detail) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise OfflineError(str(exc)) from exc
 
@@ -124,6 +147,32 @@ def _http_json(url: str, payload: Optional[dict], key: str, timeout: float) -> d
 def _version_key(name: str):
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", name)
     return (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+
+
+def gemini_candidates(names: Sequence[str]) -> List[str]:
+    """Order to try models in. Lite first: commands are short, and in testing the Lite
+    models answered in ~1.4 s while the newest full Flash was overloaded (503) or
+    allowed only 5 requests per minute on the free tier (429)."""
+    bare = [n.split("/")[-1] for n in names]
+    bad = re.compile(r"tts|image|live|embedding|audio-dialog|native-audio|computer|robotics|omni")
+    usable = [n for n in bare if "flash" in n and not bad.search(n)]
+    stable = [n for n in usable if not re.search(r"preview|exp", n)]
+    lite = sorted((n for n in stable if "lite" in n and "latest" not in n), key=_version_key, reverse=True)
+    full = sorted((n for n in stable if "lite" not in n and "latest" not in n), key=_version_key, reverse=True)
+    order = []
+    if "gemini-flash-lite-latest" in usable:
+        order.append("gemini-flash-lite-latest")
+    order += lite[:2]
+    if "gemini-flash-latest" in usable:
+        order.append("gemini-flash-latest")
+    order += full[:2]
+    order += [n for n in usable if n not in order]
+    seen, out = set(), []
+    for n in order:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
 
 
 def pick_gemini_model(names: Sequence[str]) -> Optional[str]:
@@ -151,6 +200,8 @@ def build_prompt(apps: Sequence[str], files: Sequence[str]) -> str:
         "Return ONLY JSON: {\"transcript\": verbatim words as spoken (Arabic in Arabic script, English "
         "in Latin), \"language\": \"ar\"|\"en\"|\"mixed\", \"intent\": one of the intents below, "
         "\"slots\": {...}, \"confidence\": 0..1}.\n"
+        "Never add words that were not spoken and never translate: a name or text said in English "
+        "stays English in Latin letters (\"report\", \"notes\"), Arabic stays Arabic.\n"
         "Rules: use English names for apps (\"سبوتيفاي\" -> \"spotify\"); for files and columns use the "
         "exact names from the lists when one matches what was said (\"ديمو سيلز\" -> \"demo_sales.csv\"); "
         "keep file text in the user's language; if the request is dangerous (system files, formatting, "
@@ -167,8 +218,11 @@ class CloudSpeech:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._offline_until = 0.0
-        self._model: Optional[str] = os.environ.get("KS_GEMINI_MODEL") or None
-        self._pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="ks-cloud")
+        self._forced_model: Optional[str] = os.environ.get("KS_GEMINI_MODEL") or None
+        self._model_names: Optional[List[str]] = None
+        self._cooldown: Dict[str, float] = {}
+        self.model_in_use = ""
+        self._pool = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ks-cloud")
         self.last_error = ""
 
     @property
@@ -181,39 +235,42 @@ class CloudSpeech:
         _LOG.warning("Cloud speech offline for %.0fs: %s", _OFFLINE_BACKOFF_SEC, why)
 
     # -- Gemini ---------------------------------------------------------------
-    def _gemini_model(self, key: str) -> str:
+    def _gemini_candidates(self, key: str) -> List[str]:
+        """Models to try, best first. The account's list is read once per day."""
+        if self._forced_model:
+            return [self._forced_model]
         with self._lock:
-            if self._model:
-                return self._model
-            try:
-                cached = json.loads(_MODEL_CACHE.read_text(encoding="utf-8"))
-                if time.time() - cached.get("at", 0) < 7 * 86400 and cached.get("model"):
-                    self._model = cached["model"]
-                    return self._model
-            except (OSError, ValueError):
-                pass
-            listing = _http_json(f"{_GEMINI_BASE}/models?pageSize=200", None, key, timeout=8)
-            names = [m.get("name", "") for m in listing.get("models", [])
-                     if "generateContent" in m.get("supportedGenerationMethods", [])]
-            model = pick_gemini_model(names)
-            if not model:
-                raise RuntimeError("No Gemini Flash model is available for this key.")
-            self._model = model
-            try:
-                _MODEL_CACHE.parent.mkdir(parents=True, exist_ok=True)
-                _MODEL_CACHE.write_text(json.dumps({"model": model, "at": time.time()}), encoding="utf-8")
-            except OSError:
-                pass
-            _LOG.info("Gemini model: %s", model)
-            return model
+            names = self._model_names
+            if names is None:
+                try:
+                    cached = json.loads(_MODEL_CACHE.read_text(encoding="utf-8"))
+                    if time.time() - cached.get("at", 0) < 86400 and cached.get("names"):
+                        names = cached["names"]
+                except (OSError, ValueError):
+                    names = None
+            if names is None:
+                listing = _http_json(f"{_GEMINI_BASE}/models?pageSize=200", None, key, timeout=8)
+                names = [m.get("name", "").split("/")[-1] for m in listing.get("models", [])
+                         if "generateContent" in m.get("supportedGenerationMethods", [])]
+                try:
+                    _MODEL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+                    _MODEL_CACHE.write_text(json.dumps({"names": names, "at": time.time()}), encoding="utf-8")
+                except OSError:
+                    pass
+            self._model_names = names
+        return gemini_candidates(names)
+
+    def _cooling(self, model: str) -> bool:
+        return time.monotonic() < self._cooldown.get(model, 0.0)
 
     def gemini(self, audio: np.ndarray, apps: Sequence[str], files: Sequence[str],
-               timeout: float = 12.0) -> CloudResult:
+               timeout: float = 6.0, max_models: int = 2) -> CloudResult:
+        """Try the best available models; a busy, over-quota or retired model is skipped
+        for a while (503: 30 s, 429: 65 s, 404/403: for this session)."""
         key = gemini_key()
         if not key:
             raise RuntimeError("no Gemini key")
         started = time.monotonic()
-        model = self._gemini_model(key)
         payload = {
             "contents": [{"role": "user", "parts": [
                 {"text": build_prompt(apps, files)},
@@ -222,8 +279,35 @@ class CloudSpeech:
             ]}],
             "generationConfig": {"temperature": 0, "response_mime_type": "application/json"},
         }
-        data = _http_json(f"{_GEMINI_BASE}/models/{model}:generateContent", payload, key, timeout)
-        return parse_gemini_response(data, (time.monotonic() - started) * 1000)
+        tried = 0
+        last: Optional[Exception] = None
+        for model in self._gemini_candidates(key):
+            if self._cooling(model):
+                continue
+            if tried >= max_models:
+                break
+            tried += 1
+            try:
+                data = _http_json(f"{_GEMINI_BASE}/models/{model}:generateContent", payload, key, timeout)
+            except OfflineError as exc:
+                if "timed out" not in str(exc).lower():
+                    raise
+                # A slow model is not an offline computer: pause it briefly, keep going.
+                self._cooldown[model] = time.monotonic() + 20.0
+                _LOG.info("Gemini %s timed out; paused 20s", model)
+                last = exc
+                break
+            except GeminiHTTPError as exc:
+                pause = {503: 30.0, 500: 20.0, 429: 65.0}.get(exc.code, 10 ** 9 if exc.code in (403, 404) else 15.0)
+                self._cooldown[model] = time.monotonic() + pause
+                _LOG.info("Gemini %s unavailable (HTTP %s); paused %.0fs", model, exc.code, min(pause, 3600))
+                last = exc
+                continue
+            result = parse_gemini_response(data, (time.monotonic() - started) * 1000)
+            result.source = f"gemini:{model}"
+            self.model_in_use = model
+            return result
+        raise last or RuntimeError("all Gemini models are paused")
 
     # -- Google Web Speech (free) ----------------------------------------------
     def _google_one(self, audio: np.ndarray, language: str) -> str:
@@ -260,16 +344,25 @@ class CloudSpeech:
         if not self.online:
             return None
         if gemini_key():
+            # Google runs at the same time, so a Gemini failure costs no extra wait.
+            hedge = self._pool.submit(self.google_dual, audio)
             try:
                 result = self.gemini(audio, apps, files)
                 if result.text or result.intent:
+                    hedge.cancel()
                     return result
-            except OfflineError as exc:
-                self._mark_offline(str(exc))
-                return None
             except Exception as exc:
                 self.last_error = f"Gemini failed: {exc}"
                 _LOG.warning(self.last_error)
+            try:
+                return hedge.result(timeout=10)
+            except (OfflineError, cf.TimeoutError) as exc:
+                self._mark_offline(str(exc))
+                return None
+            except Exception as exc:
+                self.last_error = f"Google speech failed: {exc}"
+                _LOG.warning(self.last_error)
+                return None
         try:
             return self.google_dual(audio)
         except OfflineError as exc:
@@ -279,6 +372,22 @@ class CloudSpeech:
             self.last_error = f"Google speech failed: {exc}"
             _LOG.warning(self.last_error)
             return None
+
+
+def _loads_lenient(text: str) -> dict:
+    """json.loads, repairing the stray backslashes models sometimes emit."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        fixed = re.sub(r"\\u(?![0-9a-fA-F]{4})", r"\\\\u", text)
+        fixed = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", fixed)
+        try:
+            return json.loads(fixed)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", fixed, re.S)
+            if m:
+                return json.loads(m.group(0))
+            raise
 
 
 def parse_gemini_response(data: dict, ms: float = 0.0) -> CloudResult:
@@ -292,7 +401,7 @@ def parse_gemini_response(data: dict, ms: float = 0.0) -> CloudResult:
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-    obj = json.loads(text)
+    obj = _loads_lenient(text)
     intent = str(obj.get("intent") or "UNKNOWN").strip().upper()
     if intent not in Intent.__members__ or intent == "DANGEROUS":
         intent = "UNKNOWN"

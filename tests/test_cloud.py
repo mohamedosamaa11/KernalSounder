@@ -106,5 +106,39 @@ class NeuralFallbackTests(unittest.TestCase):
         self.assertEqual(said, ["Opening Spotify.", "Two days left."])
 
 
+class LenientJsonTests(unittest.TestCase):
+    def test_repairs_bad_escapes(self):
+        from cloud_speech import _loads_lenient
+
+        bad = '{"transcript": "x", "slots": {"col": "price' + chr(92) + 'x"}, "z": "a' + chr(92) + 'uZZ"}'
+        obj = _loads_lenient(bad)
+        self.assertEqual(obj["transcript"], "x")
+        self.assertIn("price", obj["slots"]["col"])
+
+
+class TimeoutIsNotOfflineTests(unittest.TestCase):
+    def test_slow_gemini_falls_back_to_google_without_going_offline(self):
+        import cloud_speech as cs
+
+        c = cs.CloudSpeech()
+        c._model_names = ["gemini-flash-lite-latest"]
+        os_key = cs.gemini_key
+        cs.gemini_key = lambda: "test"
+        real_http = cs._http_json
+
+        def slow(*_a, **_k):
+            raise cs.OfflineError("The read operation timed out")
+
+        cs._http_json = slow
+        c.google_dual = lambda audio, timeout=8.0: CloudResult(text="list files", language="en", source="google-en")
+        try:
+            r = c.understand(__import__("numpy").zeros(16000, dtype="int16"))
+        finally:
+            cs._http_json = real_http
+            cs.gemini_key = os_key
+        self.assertEqual(r.text, "list files")
+        self.assertTrue(c.online)
+
+
 if __name__ == "__main__":
     unittest.main()
