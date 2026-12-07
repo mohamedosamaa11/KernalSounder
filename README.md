@@ -302,6 +302,46 @@ python train_wake_word.py train
 Train a different phrase: `python train_wake_word.py --name hey_kernel --phrase "Hey Kernel" train`,
 then run with `--wake-model hey_kernel.npz --wake-phrase "Hey Kernel"`.
 
+## Understanding speech: online first, offline fallback
+
+Measured on 11 test recordings (Egyptian Arabic, English mixed into Arabic,
+slang and broken English): the offline `tiny` model understood about 2 of 11 —
+it turns Egyptian Arabic into nonsense — while the free online path below
+understood 9 of 11 in about 0.9 s.
+
+1. **Gemini (smartest, optional, free key).** With a key, the recorded audio is
+   sent to Gemini together with the list of allowed commands, installed apps
+   and workspace files, and Gemini returns the command directly. It copes with
+   any phrasing, Arabic and English mixed in the same sentence, and broken
+   grammar. The newest Flash model is picked from your account automatically.
+   1. Get a key at https://aistudio.google.com/app/apikey (free tier).
+   2. Set it once:
+      - Windows: `setx KS_GEMINI_API_KEY "your-key"` (then reopen the terminal)
+      - Ubuntu: add `export KS_GEMINI_API_KEY="your-key"` to `~/.bashrc`
+2. **Google speech (free, no key).** The audio is recognised twice in
+   parallel, as Arabic (`KS_GOOGLE_AR`, default `ar-EG`, which also handles
+   Modern Standard Arabic) and as English, and the transcript that forms a real
+   command wins. English names said in Arabic letters are matched by sound
+   ("سبوتيفاي" → Spotify, "برايس" → price).
+3. **Offline Whisper** when there is no network, as before.
+
+Whatever comes back, Gemini included, goes through the same safety guard and
+validator as a typed command. Gemini can only choose from the listed commands,
+and dangerous requests are refused before anything runs.
+**Privacy:** in modes 1 and 2 the recorded command (only after the wake word)
+is sent to Google. `KS_CLOUD=0` keeps everything on the computer.
+
+## Voice
+
+Replies use natural neural voices: English `en-US-AvaMultilingualNeural` and
+Modern Standard Arabic `ar-SA-ZariyahNeural` (change them with `KS_VOICE_EN` /
+`KS_VOICE_AR`, e.g. `ar-SA-HamedNeural`). They come from the Microsoft Edge
+read-aloud service through `edge-tts`, which is online, needs no key, and is
+not an official API. Every sentence is cached in `models/tts_cache/`, so
+repeated replies play instantly and offline. If the service is unreachable,
+the system voice (SAPI / espeak-ng) takes over automatically. `KS_TTS=system`
+always uses the local voice.
+
 ## Security rules
 
 - A safety guard (`guard.py`) runs **before** intent matching and refuses,
@@ -336,6 +376,8 @@ app_catalog.py       installed apps (Windows Start menu / Linux .desktop), fuzzy
 vocabulary.py        personal vocabulary (vocabulary.txt)
 datetime_skill.py    date / time questions (EN + AR), pure functions
 datatools.py         text / CSV / Excel read, search, stats, edits, dashboard, undo
+cloud_speech.py      Gemini (audio -> command) and Google speech (ar + en in parallel)
+translit.py          English names written in Arabic letters, matched by sound
 security.py          sandbox + validator
 executor.py          cross-platform actions (no shell)
 config.py            all tunables, per-OS app tables

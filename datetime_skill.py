@@ -34,7 +34,7 @@ _AR_DAYS = {
     "الاربع": 2, "الاربعاء": 2, "الخميس": 3, "الجمعه": 4, "جمعه": 4, "السبت": 5, "سبت": 5,
     "الحد": 6, "الاحد": 6, "حد": 6,
 }
-_AR_DAY_NAMES = ("الاتنين", "التلات", "الاربع", "الخميس", "الجمعة", "السبت", "الحد")
+_AR_DAY_NAMES = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
 _AR_MONTH_NAMES = ("", "يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو", "يوليو", "اغسطس",
                    "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر")
 _EN_NUMBERS = {
@@ -53,7 +53,7 @@ _NAMED_DATES = {
     "christmas": (12, 25), "christmas day": (12, 25), "valentine's day": (2, 14),
     "valentines day": (2, 14), "valentine": (2, 14), "halloween": (10, 31),
     "راس السنه": (1, 1), "السنه الجديده": (1, 1), "الكريسماس": (12, 25), "الكريسمس": (12, 25),
-    "عيد الحب": (2, 14), "عيد الام": (3, 21),
+    "عيد الحب": (2, 14), "عيد الام": (3, 21), "عيد الميلاد": (12, 25), "راس السنه الميلاديه": (1, 1),
 }
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
@@ -65,6 +65,7 @@ def _norm(text: str) -> str:
     t = re.sub(r"[أإآ]", "ا", t).replace("ة", "ه").replace("ى", "ي")
     t = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", t)
     t = re.sub(r"[?!؟,،.]+(?=\s|$)", " ", t)
+    t = re.sub(r"(?<!\S)كم(?!\S)", "كام", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -102,11 +103,11 @@ def resolve_date(expr: str, today: date, prefer_future: bool = True) -> Optional
         return None
     if e in {"today", "now", "النهارده", "النهاردا", "اليوم", "انهارده"}:
         return today
-    if e in {"tomorrow", "بكره", "بكرا"}:
+    if e in {"tomorrow", "بكره", "بكرا", "غدا", "الغد"}:
         return today + timedelta(days=1)
-    if e in {"yesterday", "امبارح", "امس"}:
+    if e in {"yesterday", "امبارح", "امس", "البارحه"}:
         return today - timedelta(days=1)
-    if e in {"the day after tomorrow", "day after tomorrow", "بعد بكره", "بعد بكرا"}:
+    if e in {"the day after tomorrow", "day after tomorrow", "بعد بكره", "بعد بكرا", "بعد غد", "بعد الغد"}:
         return today + timedelta(days=2)
 
     m = re.fullmatch(r"(?:in|after)\s+(\w+)\s+(day|days|week|weeks|month|months)(?:\s+from now)?", e)
@@ -133,8 +134,8 @@ def resolve_date(expr: str, today: date, prefer_future: bool = True) -> Optional
     if m:
         return _next_weekday(today, _EN_DAYS.index(m.group(2)), force_next=m.group(1) == "next")
     for name, wd in _AR_DAYS.items():
-        if re.fullmatch(rf"(?:يوم\s+)?{name}(?:\s+(?:الجاي|الجايه|اللي جاي|الجاية))?", e):
-            return _next_weekday(today, wd, force_next="جاي" in e)
+        if re.fullmatch(rf"(?:يوم\s+)?{name}(?:\s+(?:الجاي|الجايه|اللي جاي|الجاية|القادم|القادمه|المقبل|المقبله))?", e):
+            return _next_weekday(today, wd, force_next=bool(re.search("جاي|قادم|مقبل", e)))
 
     if e in _NAMED_DATES:
         month, day = _NAMED_DATES[e]
@@ -192,7 +193,13 @@ _EN_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("today", r"\b(?:what day is (?:it|today)|what(?:'s| is) (?:the )?(?:date|day)(?: today)?|today'?s date|what is today|which day is today)\b"),
 )
 _AR_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("time", r"(?:الساعه كام|كام الساعه|الوقت كام|الساعه دلوقتي)"),
+    ("time", r"(?:الساعه كام|كام الساعه|الوقت كام|الساعه دلوقتي|ما الوقت|كام الوقت|الساعه الان)"),
+    ("days_until", r"كام (?:يوما|يوم|ايام) (?:تبقي|تبقى|بقي|متبقي|متبقيه|باقي|يتبقي|يتبقى|يفصلنا)? ?"
+                   r"(?:على|علي|حتي|حتى|عن|الي|الى|ل) (?P<when>.+)"),
+    ("days_since", r"كام (?:يوما|يوم|ايام) (?:مضي|مضى|مر|مرت|انقضي|انقضى) (?:منذ|من|على|علي) (?P<when>.+)"),
+    ("weekday_of", r"(?:في )?(?:اي|ما) يوم (?:يوافق|يكون|هو|سيكون) (?P<when>.+)"),
+    ("weekday_of", r"^(?P<when>.+?) (?:يوافق|سيوافق|يكون) (?:اي|ما) يوم$"),
+    ("today", r"(?:ما|ماهو|ما هو) (?:تاريخ )?اليوم|(?:اي|ما) يوم (?:هو )?اليوم|ما التاريخ(?: اليوم)?$|تاريخ اليوم"),
     ("days_until", r"(?:فاضل|باقي|ناقص) كام يوم (?:على|علي|ل|لحد|لغايه) (?P<when>.+)"),
     ("days_until", r"كام يوم (?:على|علي|لحد|لغايه) (?P<when>.+)"),
     ("days_since", r"(?:عدي|عدى|فات|مر) كام يوم (?:من|على|علي) (?P<when>.+)"),
@@ -225,10 +232,10 @@ def _ar_days(n: int) -> str:
     if n == 1:
         return "يوم واحد"
     if n == 2:
-        return "يومين"
+        return "يومان"
     if 3 <= n <= 10:
         return f"{n} أيام"
-    return f"{n} يوم"
+    return f"{n} يومًا"
 
 
 def _fmt_en(d: date) -> str:
@@ -249,15 +256,15 @@ def answer(slots: Dict[str, str], now: Optional[datetime] = None, language: str 
 
     if kind == "time":
         en = f"It's {now.strftime('%I:%M %p').lstrip('0')}."
-        return (f"الساعة {now.strftime('%H:%M')}." if ar else en), en
+        return (f"الساعة الآن {now.strftime('%H:%M')}." if ar else en), en
     if kind == "today":
         en = f"Today is {_fmt_en(today)}."
-        return (f"النهارده {_fmt_ar(today)}." if ar else en), en
+        return (f"اليوم هو {_fmt_ar(today)}." if ar else en), en
 
     target = resolve_date(when, today, prefer_future=kind != "days_since")
     if target is None:
         en = "I couldn't understand that date."
-        return ("مش فاهم التاريخ ده." if ar else en), en
+        return ("لم أفهم هذا التاريخ." if ar else en), en
 
     if kind == "date_of" or kind == "weekday_of":
         en = f"{when.capitalize()} is {_fmt_en(target)}." if kind == "date_of" else \
@@ -269,13 +276,13 @@ def answer(slots: Dict[str, str], now: Optional[datetime] = None, language: str 
         delta = -delta
         if delta < 0:
             en = f"That's in the future: {abs(delta)} days from now."
-            return (f"ده لسه جاي، بعد {_ar_days(abs(delta))}." if ar else en), en
+            return (f"هذا التاريخ لم يأتِ بعد، فهو بعد {_ar_days(abs(delta))}." if ar else en), en
         en = f"{delta} days have passed since {_fmt_en(target)}."
-        return (f"عدى {_ar_days(delta)} من {_fmt_ar(target)}." if ar else en), en
+        return (f"مضى {_ar_days(delta)} منذ {_fmt_ar(target)}." if ar else en), en
 
     if delta == 0:
         en = f"That's today, {_fmt_en(target)}."
-        return (f"ده النهارده، {_fmt_ar(target)}." if ar else en), en
+        return (f"إنه اليوم، {_fmt_ar(target)}." if ar else en), en
     weeks = f" (about {delta // 7} weeks)" if delta >= 14 else ""
     en = f"{delta} day{'s' if delta != 1 else ''} until {_fmt_en(target)}{weeks}."
-    return (f"فاضل {_ar_days(delta)} على {_fmt_ar(target)}." if ar else en), en
+    return (f"يتبقى {_ar_days(delta)} على {_fmt_ar(target)}." if ar else en), en

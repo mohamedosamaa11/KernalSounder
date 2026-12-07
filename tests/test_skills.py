@@ -20,12 +20,15 @@ class DateTimeTests(unittest.TestCase):
     def test_today_and_time(self):
         self.assertEqual(self.ask("what day is today"), "Today is Monday, December 7, 2026.")
         self.assertEqual(self.ask("what time is it"), "It's 2:35 PM.")
-        self.assertEqual(self.ask("النهارده ايه", "ar"), "النهارده الاتنين 7 ديسمبر 2026.")
+        self.assertEqual(self.ask("النهارده ايه", "ar"), "اليوم هو الاثنين 7 ديسمبر 2026.")
+        self.assertEqual(self.ask("ما تاريخ اليوم؟", "ar"), "اليوم هو الاثنين 7 ديسمبر 2026.")
+        self.assertEqual(self.ask("كم الساعة الآن؟", "ar"), "الساعة الآن 14:35.")
 
     def test_days_until(self):
         self.assertTrue(self.ask("how many days until December 25").startswith("18 days until Friday"))
         self.assertTrue(self.ask("how many days left until new year").startswith("25 days until Friday, January 1, 2027"))
-        self.assertEqual(self.ask("فاضل كام يوم على ٢٥ ديسمبر", "ar"), "فاضل 18 يوم على الجمعة 25 ديسمبر 2026.")
+        self.assertEqual(self.ask("فاضل كام يوم على ٢٥ ديسمبر", "ar"), "يتبقى 18 يومًا على الجمعة 25 ديسمبر 2026.")
+        self.assertEqual(self.ask("كم يومًا يتبقى على رأس السنة؟", "ar"), "يتبقى 25 يومًا على الجمعة 1 يناير 2027.")
         self.assertIn("4 أيام", self.ask("فاضل كام يوم على الجمعه", "ar"))
 
     def test_resolve_date_forms(self):

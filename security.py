@@ -228,6 +228,14 @@ def resolve_any_app(spoken_app: str):
     # Don't stall voice open/close on a cold catalog (Ubuntu VM .desktop scan).
     CATALOG.wait(1.0 if IS_LINUX else 5.0)
     found = CATALOG.find(key) or CATALOG.find(raw)
+    if found is None:
+        # "the spotify thing for me" -> try the leading words ("spotify thing", "spotify").
+        words = [w for w in key.split() if w not in {"the", "a", "my", "app", "application", "program",
+                                                    "thing", "for", "me", "please", "now"}]
+        for n in range(min(len(words), 3), 0, -1):
+            found = CATALOG.find(" ".join(words[:n]))
+            if found is not None:
+                break
     if found is not None:
         entry, _score = found
         if entry.denied:

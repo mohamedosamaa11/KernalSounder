@@ -45,6 +45,8 @@ from config import (
     CONVERSATION_IDLE_SEC,
     CONVERSATION_MAX_MISSES,
     CONVERSATION_MODE,
+    CLOUD_SPEECH,
+    SPOKEN_APP_MAP,
     LOG_FILE,
     MIC_DEVICE,
     MONITOR_INTERVAL_SEC,
@@ -119,6 +121,11 @@ class KernelSounder:
         self._conversation = False
         self._conv_misses = 0
         self._utterance_reason = ""
+        self.cloud = None
+        if CLOUD_SPEECH and getattr(args, "stt", "whisper") != "offline":
+            from cloud_speech import CloudSpeech
+
+            self.cloud = CloudSpeech()
         self._pending_at = 0.0
         self._state = "idle"
         self._capture_reason = ""
@@ -301,9 +308,9 @@ class KernelSounder:
                 self.tts.speak("Language switch failed.")
             return
         labels = {
-            "auto": ("Auto bilingual mode.", "وضع تلقائي عربي وانجليزي."),
+            "auto": ("Auto bilingual mode.", "الوضع التلقائي: العربية والإنجليزية."),
             "en": ("English mode.", "English mode."),
-            "ar": ("Arabic mode. You can say افتح جوجل.", "وضع عربي. تقدر تقول افتح جوجل."),
+            "ar": ("Arabic mode. You can say افتح جوجل.", "الوضع العربي. يمكنك أن تقول: افتح جوجل."),
         }
         en_msg, ar_msg = labels.get(applied, labels["auto"])
         spoken = ar_msg if applied == "ar" else en_msg
@@ -606,7 +613,8 @@ class KernelSounder:
         self._finish_now.clear()
         self._abort_quiet = False
         self._capture_reason = reason
-        if reason in {"wake", "button"} and not self.stt.is_model_ready():
+        cloud_ready = self.cloud is not None and self.cloud.online
+        if reason in {"wake", "button"} and not cloud_ready and not self.stt.is_model_ready():
             self._state = "warming"
             self.gui.emit("listen", active=True)
             downloaded = (WHISPER_DIR / str(self.stt.model_name or "") / "model.bin").is_file()
@@ -746,7 +754,82 @@ class KernelSounder:
                     "muted",
                 )
 
+    def _cloud_apps(self) -> list:
+        names = []
+        if self._apps_ready:
+            try:
+                from app_catalog import CATALOG
+
+                names = CATALOG.allowed_names()
+            except Exception:
+                names = []
+        return names or sorted({k for k in SPOKEN_APP_MAP if k.isascii()})
+
+    @staticmethod
+    def _cloud_files() -> list:
+        try:
+            return sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:60]
+        except OSError:
+            return []
+
+    def _cloud_to_parsed(self, cloud) -> Optional[list]:
+        """Gemini's command, unless the rules refuse it or a follow-up answer is expected."""
+        rules = parse_commands(cloud.text, language=cloud.language) if cloud.text else []
+        if rules and rules[0].intent == Intent.DANGEROUS:
+            return rules
+        if self._pending is not None or self._awaiting is not None:
+            return None
+        try:
+            intent = Intent[cloud.intent]
+        except KeyError:
+            intent = Intent.UNKNOWN
+        if intent == Intent.UNKNOWN or cloud.confidence < 0.45:
+            return rules if rules and rules[0].intent != Intent.UNKNOWN else None
+        return [ParsedCommand(intent=intent, slots=dict(cloud.slots), raw_text=cloud.text or intent.value,
+                              confidence=max(0.9, cloud.confidence), language=cloud.language or "en")]
+
+    def _handle_cloud_audio(self, audio, reason: str, capture_ms: float) -> bool:
+        """True when handled online; False means offline, so use Whisper."""
+        cloud = self.cloud.understand(audio, apps=self._cloud_apps(), files=self._cloud_files())
+        if cloud is None:
+            if not self.cloud.online:
+                self.gui.emit("status", text="Offline — using the local speech model.")
+            return False
+        self._state = "idle"
+        self._utterance_reason = reason
+        logging.info("CLOUD %s %.0fms lang=%s intent=%s slots=%s text=%r", cloud.source, cloud.ms,
+                     cloud.language, cloud.intent, cloud.slots, cloud.text)
+        self.gui.emit("status", text=f"heard via {cloud.source}")
+        if not cloud.text and (not cloud.intent or cloud.intent == "UNKNOWN"):
+            if reason == "conversation":
+                self._conversation_miss("")
+            elif reason == "followup" and self._pending is not None:
+                self._ui("result", "Say confirm or cancel.", "warn")
+                self.tts.speak("Please say confirm or cancel.")
+                self._followup_after_tts = True
+            else:
+                self._awaiting = None
+                self._ui("result", "Sorry, I didn't catch that.", "muted")
+            return True
+        self._handle_text(
+            cloud.text or (cloud.intent or ""),
+            source="voice",
+            language=cloud.language or None,
+            capture_ms=capture_ms,
+            stt_ms=cloud.ms,
+            decode_count=0,
+            preparsed=self._cloud_to_parsed(cloud) if cloud.intent else None,
+        )
+        self._continue_conversation()
+        return True
+
     def _handle_audio(self, audio, reason: str, capture_ms: float = 0.0) -> None:
+        if self.cloud is not None and self.cloud.online:
+            try:
+                if self._handle_cloud_audio(audio, reason, capture_ms):
+                    return
+            except Exception:
+                logging.exception("Cloud understanding failed; using the local model")
         try:
             if not self.stt.ready.is_set():
                 self._ui("thinking", "Loading the speech model…", "muted")
@@ -786,7 +869,7 @@ class KernelSounder:
             msg = (
                 "I didn't catch which language that was. Please repeat in English or Arabic."
                 if (result.language or "en") != "ar"
-                else "مش فاهم اللغة كويس. قول تاني بالعربي او بالانجليزي."
+                else "لم أتعرّف على اللغة جيدًا. من فضلك أعد بالعربية أو بالإنجليزية."
             )
             self.gui.emit("status", text=f"language uncertain ({result.language or '?'} "
                                          f"{result.language_probability:.0%})")
@@ -855,6 +938,7 @@ class KernelSounder:
         capture_ms: float = 0.0,
         stt_ms: float = 0.0,
         decode_count: int = 0,
+        preparsed: Optional[list] = None,
     ) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
@@ -870,6 +954,7 @@ class KernelSounder:
                 capture_ms=capture_ms,
                 stt_ms=stt_ms,
                 decode_count=decode_count,
+                preparsed=preparsed,
             )
         except Exception as exc:
             logging.exception("Command pipeline failed")
@@ -888,6 +973,7 @@ class KernelSounder:
         capture_ms: float = 0.0,
         stt_ms: float = 0.0,
         decode_count: int = 0,
+        preparsed: Optional[list] = None,
     ) -> None:
         total_t0 = time.monotonic()
         self.gui.emit("heard", text=text)
@@ -897,7 +983,7 @@ class KernelSounder:
             lang_note = f" [{language}]" if language else ""
             self._ui("thinking", f"“{text}”{lang_note}", "info")
         nlu_t0 = time.monotonic()
-        commands = parse_commands(text, language=language)
+        commands = preparsed or parse_commands(text, language=language)
         nlu_ms = (time.monotonic() - nlu_t0) * 1000.0
         parsed = commands[0]
         slots = ", ".join(f"{k}={v}" for k, v in parsed.slots.items())

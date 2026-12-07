@@ -23,7 +23,17 @@ import threading
 import time
 from typing import Callable, Optional
 
-from config import IS_WINDOWS, TTS_RATE, TTS_VOICE, TTS_VOLUME
+from config import (
+    IS_WINDOWS,
+    TTS_CACHE_DIR,
+    TTS_CACHE_MAX,
+    TTS_ENGINE,
+    TTS_RATE,
+    TTS_VOICE,
+    TTS_VOICE_AR,
+    TTS_VOICE_EN,
+    TTS_VOLUME,
+)
 
 _ECHO_TAIL_SEC = 0.35
 _ARABIC = re.compile("[؀-ۿ]")
@@ -167,7 +177,118 @@ class _Pyttsx3Voice:
         pass
 
 
-def _make_voice():
+class _NeuralVoice:
+    """Natural voices: Egyptian Arabic (ar-EG-Salma) and English (Ava multilingual).
+
+    Online through edge-tts, decoded in memory with miniaudio and played with
+    sounddevice (already used for the mic). Every sentence is cached on disk,
+    so repeated replies ("Opening Spotify.") play instantly and offline. Any
+    failure falls back to the system voice for that sentence and pauses the
+    service for a minute.
+    """
+
+    supports_arabic = True
+    takes_alt = True
+
+    def __init__(self, fallback) -> None:
+        import edge_tts  # noqa: F401
+        import miniaudio  # noqa: F401
+        import sounddevice  # noqa: F401
+
+        self._fallback = fallback
+        self._offline_until = 0.0
+        self._playing = False
+        self.name = f"neural {TTS_VOICE_EN} / {TTS_VOICE_AR}"
+        TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _cache_path(self, text: str, voice: str):
+        import hashlib
+
+        digest = hashlib.sha1(f"{voice}|{TTS_RATE}|{text}".encode("utf-8")).hexdigest()[:20]
+        return TTS_CACHE_DIR / f"{digest}.mp3"
+
+    def _synthesize(self, text: str, voice: str) -> bytes:
+        path = self._cache_path(text, voice)
+        if path.is_file():
+            return path.read_bytes()
+        import asyncio
+
+        import edge_tts
+
+        rate = f"{max(-50, min(50, round((TTS_RATE - 165) / 1.65))):+d}%"
+
+        async def run() -> bytes:
+            buf = bytearray()
+            async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
+                if chunk["type"] == "audio":
+                    buf += chunk["data"]
+            return bytes(buf)
+
+        data = asyncio.run(asyncio.wait_for(run(), timeout=10))
+        if not data:
+            raise RuntimeError("empty audio")
+        path.write_bytes(data)
+        self._trim_cache()
+        return data
+
+    @staticmethod
+    def _trim_cache() -> None:
+        try:
+            files = sorted(TTS_CACHE_DIR.glob("*.mp3"), key=lambda p: p.stat().st_mtime)
+            for old in files[:-TTS_CACHE_MAX]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def say(self, text: str, alt: str = "") -> None:
+        arabic = bool(_ARABIC.search(text))
+        voice = TTS_VOICE_AR if arabic else TTS_VOICE_EN
+        cached = self._cache_path(text, voice).is_file()
+        if cached or time.monotonic() >= self._offline_until:
+            try:
+                self._play(self._synthesize(text, voice))
+                return
+            except Exception as exc:
+                self._offline_until = time.monotonic() + 60.0
+                logging.warning("Neural voice unavailable (%s); using the system voice", exc)
+        self._say_fallback(text, alt, arabic)
+
+    def _say_fallback(self, text: str, alt: str, arabic: bool) -> None:
+        if self._fallback is None:
+            return
+        if arabic and not getattr(self._fallback, "supports_arabic", False):
+            if not alt:
+                return
+            text = alt
+        self._fallback.say(text)
+
+    def _play(self, mp3: bytes) -> None:
+        import miniaudio
+        import numpy as np
+        import sounddevice as sd
+
+        pcm = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1,
+                               sample_rate=24000)
+        samples = np.frombuffer(pcm.samples, dtype=np.int16).astype(np.float32) / 32768.0
+        self._playing = True
+        try:
+            sd.play(samples * max(0.0, min(1.0, TTS_VOLUME)), 24000, blocking=True)
+        finally:
+            self._playing = False
+
+    def stop(self) -> None:
+        if self._playing:
+            try:
+                import sounddevice as sd
+
+                sd.stop()
+            except Exception:
+                pass
+        if self._fallback is not None:
+            self._fallback.stop()
+
+
+def _make_system_voice():
     candidates = [_SapiVoice, _Pyttsx3Voice] if IS_WINDOWS else [_EspeakVoice, _Pyttsx3Voice]
     errors = []
     for factory in candidates:
@@ -176,6 +297,24 @@ def _make_voice():
         except Exception as exc:
             errors.append(f"{factory.__name__}: {exc}")
     raise RuntimeError("; ".join(errors))
+
+
+def _make_voice():
+    system = None
+    try:
+        system = _make_system_voice()
+    except Exception as exc:
+        if TTS_ENGINE != "neural":
+            raise
+        logging.warning("No system voice (%s); neural voice only", exc)
+    if TTS_ENGINE == "neural":
+        try:
+            return _NeuralVoice(system)
+        except Exception as exc:
+            logging.warning("Neural voice not available (%s); using the system voice", exc)
+    if system is None:
+        raise RuntimeError("No voice output available.")
+    return system
 
 
 class TTSEngine:
@@ -255,7 +394,10 @@ class TTSEngine:
                 if self._on_start:
                     self._on_start(text)
                 logging.info("TTS saying: %r", text)
-                self._voice.say(text)
+                if getattr(self._voice, "takes_alt", False):
+                    self._voice.say(text, alt)
+                else:
+                    self._voice.say(text)
                 logging.info("TTS finished: %r", text)
             except Exception as exc:
                 logging.warning("Speech output failed: %s", exc)

@@ -185,6 +185,16 @@ TTS_VOLUME = 0.9
 # Preferred voice name (substring). Windows: Zira / Mark / David (the newer OneCore
 # voices are tried first). Linux: an espeak voice such as mb-us1 or en-us+f3.
 TTS_VOICE = _env("KS_VOICE", "Zira" if IS_WINDOWS else "mb-us1")
+# Natural neural voices (Microsoft Edge read-aloud service via edge-tts, online,
+# no key). Falls back to the system voice above when offline or refused.
+# KS_TTS=system keeps everything local.
+TTS_ENGINE = _env("KS_TTS", "neural").lower()
+# Modern Standard Arabic voice (clearer than a dialect for most listeners).
+# Alternatives: ar-SA-HamedNeural (male), ar-EG-SalmaNeural (Egyptian).
+TTS_VOICE_AR = _env("KS_VOICE_AR", "ar-SA-ZariyahNeural")
+TTS_VOICE_EN = _env("KS_VOICE_EN", "en-US-AvaMultilingualNeural")
+TTS_CACHE_DIR = MODELS_DIR / "tts_cache"
+TTS_CACHE_MAX = int(_env_float("KS_TTS_CACHE", 300))
 
 # --- UI -----------------------------------------------------------------------
 SHOW_IDLE_PILL = _env_bool("KS_IDLE_PILL", True)
@@ -201,6 +211,15 @@ OVERLAY_FRAME_MS = int(_env_float("KS_OVERLAY_FRAME_MS", _OVERLAY_FRAME_DEFAULT)
 MASCOT_ANIM = _env_bool("KS_MASCOT_ANIM", not IS_LINUX)
 # Defer scanning installed apps until first open/close (saves startup CPU/RAM).
 LAZY_APP_CATALOG = _env_bool("KS_LAZY_APPS", True)
+
+# --- Online understanding (cloud_speech.py) ------------------------------------
+# On: Google speech (Egyptian Arabic + English in parallel), or Gemini when a key
+# is set (KS_GEMINI_API_KEY / GEMINI_API_KEY), with offline Whisper as fallback.
+# Off (KS_CLOUD=0): nothing leaves the computer.
+CLOUD_SPEECH = _env_bool("KS_CLOUD", True)
+# Arabic code for Google speech. ar-EG also understands Modern Standard Arabic;
+# use ar-SA for MSA-only speakers.
+GOOGLE_STT_ARABIC = _env("KS_GOOGLE_AR", "ar-EG")
 
 # --- Conversation mode --------------------------------------------------------
 # Say the wake word once; after each reply Nova keeps listening for the next

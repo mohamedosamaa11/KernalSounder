@@ -49,39 +49,44 @@ _DATA_INTENTS = (
     "DATA_STATS", "DATA_DASHBOARD", "UNDO",
 )
 
-_FILE = r"(?:the\s+)?(?:file\s+|ملف\s+|الملف\s+)?(?P<file>[\w.\-]+?)(?:\s+(?:file|sheet|spreadsheet|excel))?"
+_FILE = r"(?:the\s+)?(?:file\s+|ملف\s+|الملف\s+)?(?P<file>[\w.\-]+(?:\s[\w.\-]+){0,2}?)(?:\s+(?:file|sheet|spreadsheet|excel))?"
 _PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("UNDO", r"^(?:undo|undo that|undo the last change|revert(?: that)?|رجع|رجعه|تراجع|رجع اخر تعديل|الغي اخر تعديل)$"),
+    ("UNDO", r"^(?:undo|undo that|undo the last change|revert(?: that)?|رجع|رجعه|تراجع|تراجع عن [اآ]خر تعديل|"
+             r"رجع [اآ]خر تعديل|[اأ]?لغ(?:ي)? [اآ]خر تعديل)$"),
     ("DATA_DASHBOARD", rf"^(?:make|create|build|generate|show)(?: me)?(?: an?)? (?:dashboard|report|charts?)"
                        rf"(?: for| of| from| on)? {_FILE}$"),
-    ("DATA_DASHBOARD", rf"^(?:اعمل|اعملي|اعملّي|طلع|طلعلي)\s+(?:داش ?بورد|داشبورد|تقرير|رسم(?: بياني)?)"
+    ("DATA_DASHBOARD", rf"^(?:اعمل|اعملي|اعملّي|طلع|طلعلي|[اأ]نشئ|[اأ]عد)\s+(?:داش ?بورد|داشبورد|تقريرا?|"
+                       rf"رسما?(?: بيانيا?)?|لوح[ةه] معلومات|لوح[ةه])"
                        rf"(?:\s+(?:ل|لـ|عن|من|على))?\s+{_FILE}$"),
     ("DATA_DELETE_COLUMN", rf"^(?:delete|remove|drop)\s+(?:the\s+)?column\s+(?P<col>.+?)\s+(?:from|in|of)\s+{_FILE}$"),
-    ("DATA_DELETE_COLUMN", rf"^(?:امسح|احذف|شيل)\s+(?:ال)?عمود\s+(?P<col>.+?)\s+(?:من|في|فى)\s+{_FILE}$"),
+    ("DATA_DELETE_COLUMN", rf"^(?:امسح|[اإ]حذف|شيل|[اأ]زل)\s+(?:ال)?عمود\s+(?P<col>.+?)\s+(?:من|في|فى)\s+{_FILE}$"),
     ("DATA_DELETE_ROWS", rf"^(?:delete|remove)\s+(?:the\s+|all\s+)?(?:rows|lines)\s+(?:with|containing|that contain|"
                          rf"where|matching)\s+(?P<query>.+?)\s+(?:from|in)\s+{_FILE}$"),
-    ("DATA_DELETE_ROWS", rf"^(?:امسح|احذف|شيل)\s+(?:ال)?(?:صفوف|سطور|الصفوف|السطور)\s+(?:اللي\s+)?(?:فيها|بها)\s+"
+    ("DATA_DELETE_ROWS", rf"^(?:امسح|[اإ]حذف|شيل|[اأ]زل)\s+(?:ال)?(?:صفوف|سطور|الصفوف|السطور)\s+"
+                         rf"(?:اللي\s+|التي\s+)?(?:فيها|بها|تحتوي على|تحتوي)\s+"
                          rf"(?P<query>.+?)\s+(?:من|في)\s+{_FILE}$"),
     ("DATA_STATS", rf"^(?:what(?:'s| is) the\s+)?(?P<op>sum|total|average|mean|max|maximum|highest|min|minimum|lowest|count)"
                    rf"\s+(?:of\s+)?(?:the\s+)?(?:column\s+)?(?P<col>.+?)\s+(?:in|of|from)\s+{_FILE}$"),
-    ("DATA_STATS", rf"^(?:احسب(?:لي)?\s+)?(?P<op>مجموع|اجمالي|متوسط|اكبر|اعلى|اصغر|اقل|عدد)\s+(?:ال)?(?:عمود\s+)?"
+    ("DATA_STATS", rf"^(?:(?:احسب|احسبلي|هات|قولي|[اأ]عطني|ما هو|ما)(?:\s*لي)?\s+)?(?:ال)?"
+                   rf"(?P<op>مجموعه|مجموع|[اإ]جمالي|متوسط|[اأ]كبر|[اأ]على|[اأ]صغر|[اأ]قل|عدد)\s+(?:ال)?(?:عمود\s+)?"
                    rf"(?P<col>.+?)\s+(?:في|فى|من)\s+{_FILE}$"),
     ("DATA_STATS", rf"^(?:statistics|stats|summary|summarize|analyze|analyse)(?:\s+(?:of|for|on))?\s+{_FILE}$"),
-    ("DATA_STATS", rf"^(?:احصائيات|احصائيه|ملخص|لخص|حلل)\s+{_FILE}$"),
+    ("DATA_STATS", rf"^(?:[اإ]حصائيات|[اإ]حصائي[ةه]|ملخص|لخص|حلل|[اأ]عطني ملخص)\s+{_FILE}$"),
     ("FILE_SEARCH", rf"^(?:search|find|look|look up)\s+(?:for\s+)?(?P<query>.+?)\s+in\s+{_FILE}$"),
-    ("FILE_SEARCH", rf"^(?:دور|دورلي|ابحث|ابحثلي|دوّر)\s+(?:على|علي|عن)\s+(?P<query>.+?)\s+(?:في|فى)\s+{_FILE}$"),
+    ("FILE_SEARCH", rf"^(?:دور|دورلي|[اإ]بحث|ابحثلي|دوّر|فتش)\s+(?:على|علي|عن)\s+(?P<query>.+?)\s+(?:في|فى)\s+{_FILE}$"),
     ("FILE_WRITE", rf"^(?:write|add|append|type|put|note)\s+(?P<text>.+?)\s+(?:in|into|to|on)\s+{_FILE}$"),
     ("FILE_WRITE", rf"^(?:in|into|to)\s+{_FILE}\s+(?:write|add|append)\s+(?P<text>.+)$"),
-    ("FILE_WRITE", rf"^(?:اكتب|اكتبلي|ضيف|زود|سجل)\s+(?P<text>.+?)\s+(?:في|فى|ف)\s+{_FILE}$"),
+    ("FILE_WRITE", rf"^(?:[اأ]كتب|اكتبلي|ضيف|زود|سجل|[اأ]ضف|دون)\s+(?P<text>.+?)\s+(?:في|فى|ف|[اإ]لى)\s+{_FILE}$"),
     ("FILE_READ", rf"^(?:read|read me|read out)\s+{_FILE}$"),
     ("FILE_READ", rf"^what(?:'s| is) in(?:side)?\s+{_FILE}$"),
-    ("FILE_READ", rf"^(?:اقرا|اقرالي|اقرأ|اقرألي)\s+{_FILE}$"),
+    ("FILE_READ", rf"^(?:[اإ]قرا|اقرالي|[اإ]قرأ|اقرألي)\s+{_FILE}$"),
 )
 
 _OPS_EN = {"sum": "sum", "total": "sum", "average": "mean", "mean": "mean", "max": "max",
            "maximum": "max", "highest": "max", "min": "min", "minimum": "min", "lowest": "min", "count": "count"}
-_OPS_AR = {"مجموع": "sum", "اجمالي": "sum", "متوسط": "mean", "اكبر": "max", "اعلى": "max",
-           "اصغر": "min", "اقل": "min", "عدد": "count"}
+_OPS_AR = {"مجموع": "sum", "مجموعه": "sum", "اجمالي": "sum", "إجمالي": "sum", "متوسط": "mean", "اكبر": "max",
+           "أكبر": "max", "اعلى": "max", "أعلى": "max", "اصغر": "min", "أصغر": "min", "اقل": "min", "أقل": "min",
+           "عدد": "count"}
 _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7,
              "eighth": 8, "ninth": 9, "tenth": 10, "الاول": 1, "التاني": 2, "الثاني": 2, "التالت": 3,
              "الثالث": 3, "الرابع": 4, "الخامس": 5}
@@ -101,6 +106,8 @@ def parse(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
         if not m:
             continue
         slots = {k: v.strip(" '\"") for k, v in m.groupdict().items() if v}
+        if "file" in slots:
+            slots["file"] = re.sub(r"^(?:my|the|a|our)\s+", "", slots["file"], flags=re.IGNORECASE)
         if "op" in slots:
             op = slots["op"].lower()
             slots["op"] = _OPS_EN.get(op) or _OPS_AR.get(op) or "sum"
@@ -151,7 +158,24 @@ def find_data_file(spoken: str) -> Optional[Path]:
         return sorted(stem_hits, key=lambda f: order.index(f.suffix.lower()))[0]
     stems = {f.stem.lower(): f for f in files}
     close = difflib.get_close_matches(Path(name).stem, list(stems), n=1, cutoff=0.8)
-    return stems[close[0]] if close else None
+    if close:
+        return stems[close[0]]
+    return _by_sound(name, stems)
+
+
+def _by_sound(spoken: str, options: Dict[str, "object"], cutoff: float = 0.75):
+    """English names said in Arabic letters ("ديمو سيلز" -> demo_sales)."""
+    from translit import has_arabic, sound_key
+
+    if not has_arabic(spoken):
+        return None
+    target = sound_key(spoken)
+    best, best_score = None, 0.0
+    for key, value in options.items():
+        score = difflib.SequenceMatcher(None, target, sound_key(key)).ratio()
+        if score > best_score:
+            best, best_score = value, score
+    return best if best_score >= cutoff else None
 
 
 def resolve_target(spoken: str, *, must_exist: bool = True, default_ext: str = ".txt") -> Path:
@@ -327,6 +351,9 @@ def resolve_column(header: Sequence[str], spec: str) -> int:
     close = difflib.get_close_matches(s, names, n=1, cutoff=0.75)
     if close:
         return names.index(close[0])
+    by_sound = _by_sound(s, {n: i for i, n in enumerate(names) if n})
+    if by_sound is not None:
+        return by_sound
     shown = ", ".join(h for h in header[:8] if h)
     raise DataError(f"No column '{raw}'. Columns: {shown}.")
 

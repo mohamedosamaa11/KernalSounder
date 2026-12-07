@@ -335,7 +335,7 @@ def _execute_skill(command: ParsedCommand, validation: ValidationResult) -> Exec
         reply, english = datetime_skill.answer(slots, language=language)
         return ExecutionResult(True, reply, reply, display, spoken_alt=english)
     if intent == Intent.CONVERSATION_END:
-        text = "تمام." if language == "ar" else "Okay."
+        text = "حسنًا." if language == "ar" else "Okay."
         return ExecutionResult(True, text, text, display, spoken_alt="Okay.")
 
     import datatools

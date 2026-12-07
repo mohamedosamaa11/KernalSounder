@@ -238,13 +238,13 @@ CREATE_VERBS = ("create", "make", "new", "touch")
 DELETE_VERBS = ("delete", "remove", "erase", "unlink")
 
 _AR_OPEN_VERBS = ("افتح", "افتحلي", "شغل", "هات")
-_AR_CLOSE_VERBS = ("اقفل", "قفل", "سد")
-_AR_CREATE_VERBS = ("اعمل", "انشئ", "انشاء")
+_AR_CLOSE_VERBS = ("اقفل", "قفل", "سد", "اغلق", "اقفلي")
+_AR_CREATE_VERBS = ("اعمل", "اعملي", "انشئ", "انشي", "انشاء", "سوي", "يعمل")
 _AR_DELETE_VERBS = ("امسح", "احذف", "شيل")
 _AR_RENAME_VERBS = ("غير", "سمي")
 _AR_LIST_VERBS = ("وريني", "اعرض")
-_AR_FILE_WORDS = ("ملف", "ملفات", "الملفات", "مستند")
-_AR_FOLDER_WORDS = ("فولدر", "مجلد", "المجلد", "الفولدر", "دليل")
+_AR_FILE_WORDS = ("ملف", "ملفا", "ملفات", "الملفات", "مستند", "مستندا")
+_AR_FOLDER_WORDS = ("فولدر", "مجلد", "المجلد", "الفولدر", "دليل", "مجلدا")
 _AR_USAGE_WORDS = ("الرام", "رام", "المعالج", "الديسك", "ديسك", "استخدام", "حاله", "الجهاز")
 _AR_PROCESS_WORDS = ("العمليات", "عمليات", "البرامج", "شغاله")
 
@@ -563,14 +563,14 @@ _NAME_INTRO = (
 )
 _NAME_INTRO_RE = re.compile(rf"^(?:{_NAME_INTRO})\s+", re.IGNORECASE)
 _CREATE_FILE_RE = re.compile(
-    r"(?:create|make|new|touch|اعمل|انشئ|انشاء|عايز|عاوز)\s+"
-    r"(?:new\s+)?(?:file|document|ملف|مستند)(?:\s+جديد)?\s*"
+    r"(?:create|make|new|touch|اعمل|اعملي|انشئ|انشي|انشاء|سوي|يعمل|عايز|عاوز)\s+"
+    r"(?:new\s+)?(?:file|document|ملفا|ملف|مستندا|مستند)(?:\s+(?:جديدا|جديد))?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
 _CREATE_FOLDER_RE = re.compile(
-    r"(?:create|make|new|اعمل|انشئ|انشاء)\s+"
-    r"(?:new\s+)?(?:folder|directory|dir|فولدر|مجلد)(?:\s+جديد)?\s*"
+    r"(?:create|make|new|اعمل|اعملي|انشئ|انشي|انشاء|سوي)\s+"
+    r"(?:new\s+)?(?:folder|directory|dir|فولدر|مجلدا|مجلد)(?:\s+(?:جديدا|جديد))?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
@@ -581,8 +581,8 @@ _RENAME_RE = re.compile(
     re.IGNORECASE,
 )
 _DELETE_RE = re.compile(
-    r"(?:delete|remove|erase|unlink|امسح|احذف|شيل)\s+"
-    r"(?:file|folder|directory|ملف|مجلد|فولدر)?\s*"
+    r"(?:delete|remove|erase|unlink|امسح|احذف|شيل|ازل)\s+"
+    r"(?:file|folder|directory|الملف|المجلد|ملف|مجلد|فولدر)?\s*"
     rf"(?:{_NAME_INTRO})?\s*(?P<name>.*)$",
     re.IGNORECASE,
 )
@@ -619,7 +619,7 @@ _FALLBACK_TEXT_EN = (
     "or show cpu usage."
 )
 _FALLBACK_TEXT_AR = (
-    "الامر مش مفهوم. تقدر تقول اعرض الملفات، افتح المتصفح، او وريني الرام."
+    "لم أفهم الأمر. يمكنك أن تقول: اعرض الملفات، أو افتح المتصفح، أو اعرض استخدام الذاكرة."
 )
 _HELP_TEXT_EN = (
     "You can say: list files; create file called notes.txt; "
@@ -634,16 +634,16 @@ _HELP_TEXT_EN = (
     "Ask what apps are available to hear the app names I know."
 )
 _HELP_TEXT_AR = (
-    "تقدر تقول: اعرض الملفات؛ اعمل ملف اسمه notes.txt؛ "
-    "اعمل فولدر اسمه projects؛ غير اسم old.txt الي new.txt؛ "
-    "امسح ملف notes.txt؛ افتح المتصفح او افتح جوجل او افتح google؛ "
-    "اقفل فايرفوكس؛ وريني العمليات؛ او وريني الرام والمعالج. "
-    "قول حول للانجليزي، حول للعربي، او وضع تلقائي. "
-    "اسال النهارده ايه، او فاضل كام يوم على تاريخ. "
-    "مع الملفات: اكتب اشتري لبن في notes؛ اقرا notes؛ دور على احمد في sales؛ "
-    "مجموع عمود price في sales؛ احصائيات sales؛ امسح عمود B من sales؛ "
-    "اعمل داشبورد ل sales؛ ورجع. قول باي عشان تقفل المحادثه. "
-    "اسال ايه البرامج عشان تسمع الاسماء اللي اعرفها."
+    "يمكنك أن تقول: اعرض الملفات؛ أنشئ ملفًا اسمه notes.txt؛ "
+    "أنشئ مجلدًا اسمه projects؛ غيّر اسم old.txt إلى new.txt؛ "
+    "احذف الملف notes.txt؛ افتح المتصفح أو افتح جوجل؛ "
+    "أغلق فايرفوكس؛ اعرض العمليات؛ أو اعرض استخدام الذاكرة والمعالج. "
+    "قل: حوّل إلى الإنجليزية، أو حوّل إلى العربية، أو الوضع التلقائي. "
+    "اسأل: ما تاريخ اليوم؟ أو كم يومًا يتبقى على تاريخ معيّن؟ "
+    "ومع الملفات: اكتب اشترِ حليبًا في notes؛ اقرأ notes؛ ابحث عن أحمد في sales؛ "
+    "احسب مجموع عمود price في sales؛ إحصائيات sales؛ احذف العمود B من sales؛ "
+    "أنشئ لوحة معلومات لـ sales؛ وتراجع. قل: شكرًا، لإنهاء المحادثة. "
+    "واسأل: ما البرامج المتاحة؟ لتسمع أسماء البرامج التي أعرفها."
 )
 _APPS_HELP_TEXT_EN = (
     "I can open the browser, Firefox, Chrome or Edge, "
@@ -652,10 +652,9 @@ _APPS_HELP_TEXT_EN = (
     "photos, and paint. Try saying open browser, open files, or open terminal."
 )
 _APPS_HELP_TEXT_AR = (
-    "اقدر افتح المتصفح وفايرفوكس وكروم وجوجل، "
-    "الفولدر لمدير الملفات، التيرمينال، "
-    "المفكرة، الالة الحاسبة، الفيديوهات، "
-    "الصور، وpaint. جرب قول افتح جوجل او افتح google او افتح المتصفح."
+    "يمكنني فتح المتصفح وفايرفوكس وكروم وجوجل، ومدير الملفات، والطرفية، "
+    "والمفكرة، والآلة الحاسبة، ومشغّل الفيديو، والصور، وبرنامج الرسم. "
+    "جرّب أن تقول: افتح جوجل، أو افتح المتصفح."
 )
 
 def _lang_key(language: Optional[str], text: str = "") -> str:
@@ -1161,15 +1160,15 @@ _QUESTIONS_EN = {
     Intent.CLOSE_APP: (("app", "Which app should I close?"),),
 }
 _QUESTIONS_AR = {
-    Intent.CREATE_FILE: (("name", "اسم الملف ايه؟"),),
-    Intent.CREATE_FOLDER: (("name", "اسم المجلد ايه؟"),),
-    Intent.DELETE_FILE: (("name", "امسح انهي ملف؟"),),
+    Intent.CREATE_FILE: (("name", "ما اسم الملف؟"),),
+    Intent.CREATE_FOLDER: (("name", "ما اسم المجلد؟"),),
+    Intent.DELETE_FILE: (("name", "أي ملف تريد حذفه؟"),),
     Intent.RENAME_FILE: (
-        ("source", "اغير اسم انهي ملف؟"),
-        ("destination", "اسميه ايه؟"),
+        ("source", "أي ملف تريد إعادة تسميته؟"),
+        ("destination", "ما الاسم الجديد؟"),
     ),
-    Intent.OPEN_APP: (("app", "افتح انهي برنامج؟"),),
-    Intent.CLOSE_APP: (("app", "اقفل انهي برنامج؟"),),
+    Intent.OPEN_APP: (("app", "أي برنامج تريد فتحه؟"),),
+    Intent.CLOSE_APP: (("app", "أي برنامج تريد إغلاقه؟"),),
 }
 
 
@@ -1322,6 +1321,7 @@ _WAKE_RAW = re.compile(
     re.IGNORECASE,
 )
 _CONVERSATION_END = frozenset({
+    "شكرا لك", "شكرا جزيلا", "انتهينا", "هذا كل شيء", "هذا كل شي", "الى اللقاء", "وداعا",
     "bye", "bye bye", "goodbye", "good bye", "stop listening", "that's all", "that is all",
     "thats all", "thanks", "thank you", "thanks nova", "thank you nova", "no thanks", "nothing else",
     "we're done", "we are done", "end conversation", "go to sleep", "sleep",
