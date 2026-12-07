@@ -627,6 +627,10 @@ _HELP_TEXT_EN = (
     "delete file notes.txt; open browser or open google; close firefox; "
     "show processes; or show cpu ram and disk usage. "
     "Say switch to arabic, switch to english, or auto language. "
+    "Ask what day it is, or how many days until a date. "
+    "With files: write buy milk in notes; read notes; search for Ahmed in sales; "
+    "sum of price in sales; statistics of sales; delete column B from sales; "
+    "make a dashboard for sales; and undo. Say bye to end the conversation. "
     "Ask what apps are available to hear the app names I know."
 )
 _HELP_TEXT_AR = (
@@ -635,6 +639,10 @@ _HELP_TEXT_AR = (
     "امسح ملف notes.txt؛ افتح المتصفح او افتح جوجل او افتح google؛ "
     "اقفل فايرفوكس؛ وريني العمليات؛ او وريني الرام والمعالج. "
     "قول حول للانجليزي، حول للعربي، او وضع تلقائي. "
+    "اسال النهارده ايه، او فاضل كام يوم على تاريخ. "
+    "مع الملفات: اكتب اشتري لبن في notes؛ اقرا notes؛ دور على احمد في sales؛ "
+    "مجموع عمود price في sales؛ احصائيات sales؛ امسح عمود B من sales؛ "
+    "اعمل داشبورد ل sales؛ ورجع. قول باي عشان تقفل المحادثه. "
     "اسال ايه البرامج عشان تسمع الاسماء اللي اعرفها."
 )
 _APPS_HELP_TEXT_EN = (
@@ -757,6 +765,8 @@ def normalize_speech(text: str) -> str:
     for src, dst in _SPOKEN_REPLACEMENTS:
         lowered = lowered.replace(src, dst)
     lowered = _WORD_DOT.sub(".", lowered)
+    # The multilingual model writes spoken "dot txt" as ".text" ("old.text").
+    lowered = re.sub(r"(?<=\w)\.text\b", ".txt", lowered)
     lowered = _MULTI_SPACE.sub(" ", lowered).strip(" .,")
     return lowered
 
@@ -1307,12 +1317,58 @@ def _parse_clause(raw_text: str, clause: str, language: Optional[str] = None) ->
     )
 
 
+_WAKE_RAW = re.compile(
+    r"^\s*(?:(?:hey|hi|hello|ok|okay|high|يا)[\s,]*)?(?:nova|jarvis|sounder|نوفا|نوڤا)\b[\s,.!:،]*",
+    re.IGNORECASE,
+)
+_CONVERSATION_END = frozenset({
+    "bye", "bye bye", "goodbye", "good bye", "stop listening", "that's all", "that is all",
+    "thats all", "thanks", "thank you", "thanks nova", "thank you nova", "no thanks", "nothing else",
+    "we're done", "we are done", "end conversation", "go to sleep", "sleep",
+    "باي", "سلام", "مع السلامه", "خلاص", "خلاص كده", "بس كده", "شكرا", "شكرا يا نوفا", "متشكر",
+    "كفايه", "اقفل المحادثه", "نام",
+})
+
+
+def _skill_command(raw_text: str, normalized: str, language: Optional[str]) -> Optional[ParsedCommand]:
+    """Date questions, conversation end and file/data commands, matched on the whole
+    utterance (so "write milk and eggs in notes" is not split at "and"). Runs after
+    the safety guard: anything the guard refuses never reaches a file."""
+    lang = _lang_key(language, normalized)
+    if danger_reason(normalized):
+        return None
+    bare = normalized.strip(" .!?؟")
+    if bare in _CONVERSATION_END:
+        return ParsedCommand(intent=Intent.CONVERSATION_END, raw_text=raw_text, confidence=0.99,
+                             language=lang)
+    import datetime_skill
+
+    when = datetime_skill.parse(normalized)
+    if when is not None:
+        return ParsedCommand(intent=Intent.DATE_QUERY, slots=when, raw_text=raw_text,
+                             confidence=0.97, language=lang)
+    import datatools
+
+    cased = _WAKE_RAW.sub("", raw_text or "").strip()
+    cased = re.sub(r"\s+(?:dot|period)\s+", ".", cased, flags=re.IGNORECASE)
+    cased = re.sub(r"(?<=\w)\.text\b", ".txt", cased, flags=re.IGNORECASE)
+    match = datatools.parse(cased)
+    if match is None:
+        return None
+    intent_name, slots = match
+    return ParsedCommand(intent=Intent[intent_name], slots=slots, raw_text=raw_text,
+                         confidence=0.95, language=lang)
+
+
 def parse_commands(raw_text: str, language: Optional[str] = None) -> list[ParsedCommand]:
     """Parse each command clause in order (capped at 3)."""
     original = strip_wake_words(normalize_speech(raw_text))
     if not original:
         return [ParsedCommand(intent=Intent.UNKNOWN, raw_text=raw_text, confidence=0.0,
                               language=_lang_key(language, raw_text))]
+    skill = _skill_command(raw_text, original, language)
+    if skill is not None:
+        return [skill]
     original = fuzzy_fix(original)
     clauses = split_clauses(original) or [original]
     lang = _lang_key(language, original)

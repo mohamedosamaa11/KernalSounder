@@ -49,6 +49,7 @@ class ExecutionResult:
     spoken: str
     details: str
     display_command: str
+    spoken_alt: str = ""
 
 
 def _friendly(app_id: Optional[str]) -> str:
@@ -67,6 +68,8 @@ def _list_workspace(root: Path) -> List[str]:
     rows = []
     entries = sorted(os.scandir(root), key=lambda e: (not e.is_dir(), e.name.lower()))
     for entry in entries:
+        if entry.name.startswith("."):
+            continue
         try:
             info = entry.stat(follow_symlinks=False)
         except OSError:
@@ -322,12 +325,65 @@ def _process_table(limit: int = PROCESS_LIST_LIMIT) -> str:
     return "\n".join(lines)
 
 
+def _execute_skill(command: ParsedCommand, validation: ValidationResult) -> ExecutionResult:
+    display = validation.action
+    intent, slots = command.intent, command.slots
+    language = getattr(command, "language", "en") or "en"
+    if intent == Intent.DATE_QUERY:
+        import datetime_skill
+
+        reply, english = datetime_skill.answer(slots, language=language)
+        return ExecutionResult(True, reply, reply, display, spoken_alt=english)
+    if intent == Intent.CONVERSATION_END:
+        text = "تمام." if language == "ar" else "Okay."
+        return ExecutionResult(True, text, text, display, spoken_alt="Okay.")
+
+    import datatools
+
+    path = validation.resolved_path
+    try:
+        if intent == Intent.UNDO:
+            msg = datatools.undo()
+            return ExecutionResult(True, msg, msg, display)
+        if intent == Intent.FILE_WRITE:
+            out = datatools.write_text(path, slots.get("text", ""))
+        elif intent == Intent.FILE_READ:
+            out = datatools.read_file(path)
+        elif intent == Intent.FILE_SEARCH:
+            out = datatools.search(path, slots.get("query", ""))
+        elif intent == Intent.DATA_STATS:
+            out = (datatools.column_stats(path, slots["col"], slots.get("op", "sum")) if slots.get("col")
+                   else datatools.summary(path))
+        elif intent == Intent.DATA_DELETE_COLUMN:
+            out = datatools.delete_column(path, slots.get("col", ""))
+        elif intent == Intent.DATA_DELETE_ROWS:
+            out = datatools.delete_rows(path, slots.get("query", ""))
+        elif intent == Intent.DATA_DASHBOARD:
+            out = datatools.dashboard(path)
+        else:
+            raise datatools.DataError("Unsupported file command.")
+    except datatools.DataError as exc:
+        return ExecutionResult(False, str(exc), str(exc), display)
+    if out.open_path is not None:
+        import webbrowser
+
+        try:
+            webbrowser.open(out.open_path.resolve().as_uri())
+        except Exception:
+            pass
+    return ExecutionResult(out.ok, out.spoken, out.details or out.spoken, display)
+
+
 def execute(command: ParsedCommand, validation: ValidationResult) -> ExecutionResult:
     display = validation.action
     if validation.state != ValidationState.SAFE:
         return ExecutionResult(False, validation.reason, validation.reason, display)
 
     intent = command.intent
+    from security import _SKILL_INTENTS
+
+    if intent in _SKILL_INTENTS:
+        return _execute_skill(command, validation)
     path = validation.resolved_path
 
     try:

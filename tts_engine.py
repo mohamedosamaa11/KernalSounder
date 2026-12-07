@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -25,6 +26,7 @@ from typing import Callable, Optional
 from config import IS_WINDOWS, TTS_RATE, TTS_VOICE, TTS_VOLUME
 
 _ECHO_TAIL_SEC = 0.35
+_ARABIC = re.compile("[؀-ۿ]")
 
 
 class _SapiVoice:
@@ -34,7 +36,9 @@ class _SapiVoice:
 
         comtypes.CoInitialize()
         self._voice = comtypes.client.CreateObject("SAPI.SpVoice")
+        self._arabic_token = None
         self.name = self._pick_voice(comtypes.client)
+        self._default_token = self._voice.Voice
         self._voice.Rate = max(-10, min(10, round((TTS_RATE - 165) / 12)))
         self._voice.Volume = int(max(0.0, min(1.0, TTS_VOLUME)) * 100)
 
@@ -53,6 +57,8 @@ class _SapiVoice:
             tokens += [desktop.Item(i) for i in range(desktop.Count)]
         except Exception:
             pass
+        arabic = [t for t in tokens if "arabic" in t.GetDescription().lower()]
+        self._arabic_token = arabic[0] if arabic else None
         english = [t for t in tokens if "english" in t.GetDescription().lower()] or tokens
         preferred = [t for t in english if TTS_VOICE.lower() in t.GetDescription().lower()]
         for token in preferred + english:
@@ -70,7 +76,19 @@ class _SapiVoice:
             self._voice.Volume = int(max(0.0, min(1.0, TTS_VOLUME)) * 100)
         except Exception:
             pass
+        if self._arabic_token is not None and _ARABIC.search(text):
+            self._voice.Voice = self._arabic_token
+            try:
+                self._voice.Speak(text, 0)
+            finally:
+                self._voice.Voice = self._default_token
+            return
         self._voice.Speak(text, 0)
+
+    @property
+    def supports_arabic(self) -> bool:
+        """Windows needs an Arabic voice (Settings > Time & language > Speech > Add voices)."""
+        return self._arabic_token is not None
 
     def stop(self) -> None:
         try:
@@ -111,8 +129,11 @@ class _EspeakVoice:
         except Exception:
             return False
 
+    supports_arabic = True
+
     def say(self, text: str) -> None:
-        argv = [self._exe, "-v", self.name, "-s", str(int(TTS_RATE)),
+        voice = "ar" if _ARABIC.search(text) else self.name
+        argv = [self._exe, "-v", voice, "-s", str(int(TTS_RATE)),
                 "-a", str(int(max(0.0, min(1.0, TTS_VOLUME)) * 200)), "--", text]
         self._proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -130,6 +151,7 @@ class _EspeakVoice:
 
 class _Pyttsx3Voice:
     name = "pyttsx3 default"
+    supports_arabic = False
 
     def say(self, text: str) -> None:
         import pyttsx3
@@ -177,14 +199,16 @@ class TTSEngine:
                 return True
         return time.monotonic() < self._quiet_after
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, alt: Optional[str] = None) -> None:
+        """Queue a sentence. `alt` is said instead when the text is Arabic and no
+        Arabic voice is installed (otherwise an English voice reads Arabic as noise)."""
         cleaned = (text or "").strip()
         if not cleaned or self._failed:
             return
         with self._pending_lock:
             self._pending += 1
         try:
-            self._queue.put_nowait(cleaned)
+            self._queue.put_nowait((cleaned, (alt or "").strip()))
         except queue.Full:
             with self._pending_lock:
                 self._pending -= 1
@@ -216,9 +240,17 @@ class TTSEngine:
 
         logging.info("TTS ready: %s", getattr(self._voice, "name", type(self._voice).__name__))
         while True:
-            text = self._queue.get()
-            if text is None:
+            item = self._queue.get()
+            if item is None:
                 break
+            text, alt = item
+            if _ARABIC.search(text) and not getattr(self._voice, "supports_arabic", False):
+                if not alt:
+                    logging.info("TTS skipped (no Arabic voice): %r", text)
+                    with self._pending_lock:
+                        self._pending = max(0, self._pending - 1)
+                    continue
+                text = alt
             try:
                 if self._on_start:
                     self._on_start(text)

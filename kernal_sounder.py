@@ -42,6 +42,9 @@ from config import (
     EARCON,
     IDLE_STATS_SEC,
     LAZY_APP_CATALOG,
+    CONVERSATION_IDLE_SEC,
+    CONVERSATION_MAX_MISSES,
+    CONVERSATION_MODE,
     LOG_FILE,
     MIC_DEVICE,
     MONITOR_INTERVAL_SEC,
@@ -62,6 +65,7 @@ from config import (
     WAKE_THRESHOLD,
     WAKE_VERIFY,
     WAKE_VERIFY_SEC,
+    WHISPER_DIR,
     WHISPER_MODEL,
     WORKSPACE,
 )
@@ -112,6 +116,9 @@ class KernelSounder:
         self._busy = threading.Lock()
         self._pending: Optional[PendingDelete] = None
         self._awaiting: Optional[dict] = None
+        self._conversation = False
+        self._conv_misses = 0
+        self._utterance_reason = ""
         self._pending_at = 0.0
         self._state = "idle"
         self._capture_reason = ""
@@ -492,6 +499,9 @@ class KernelSounder:
                 if self._pending is not None or self._awaiting is not None:
                     self._begin_capture("followup")
                     continue
+                if self._conversation:
+                    self._begin_capture("conversation")
+                    continue
             if self._manual.is_set():
                 self._manual.clear()
                 self._begin_capture("button")
@@ -599,8 +609,10 @@ class KernelSounder:
         if reason in {"wake", "button"} and not self.stt.is_model_ready():
             self._state = "warming"
             self.gui.emit("listen", active=True)
+            downloaded = (WHISPER_DIR / str(self.stt.model_name or "") / "model.bin").is_file()
             self._ui(
                 "thinking",
+                "Loading the speech model… wait for the beep." if downloaded else
                 "First-time speech download… wait for the beep (or run download_models.py).",
                 "muted",
             )
@@ -660,7 +672,13 @@ class KernelSounder:
         start_timeout = CAPTURE_START_TIMEOUT_SEC
         if reason == "followup":
             start_timeout = max(6.0, CAPTURE_START_TIMEOUT_SEC * 0.6)
-        self.recorder.reset(start_timeout=start_timeout)
+        elif reason == "conversation":
+            start_timeout = CONVERSATION_IDLE_SEC
+        if reason in {"wake", "button"}:
+            self._conversation = CONVERSATION_MODE
+            self._conv_misses = 0
+        short_answers_ok = reason in {"followup", "conversation"}
+        self.recorder.reset(start_timeout=start_timeout, min_speech=0.12 if short_answers_ok else 0.25)
         self._capture_reason = reason
         self._capture_t0 = time.monotonic()
         self._state = "capture"
@@ -668,10 +686,11 @@ class KernelSounder:
         if reason in {"wake", "button"} and EARCON:
             play_earcon("wake")
         if reason == "followup" and self._pending is not None:
-            target = self._pending[1].resolved_path.name if self._pending[1].resolved_path else "it"
-            self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
+            self._ui("confirm", f"{self._confirm_prompt(self._pending[1])}  Say confirm or cancel.", "warn")
         elif reason == "followup" and self._awaiting is not None:
             self._ui("listening", self._awaiting["question"], "info")
+        elif reason == "conversation":
+            self._ui("listening", "Still listening… say “bye” to stop.", "muted")
         else:
             self._ui("listening", "Listening… speak now.", "muted")
 
@@ -683,6 +702,7 @@ class KernelSounder:
             self._state = "idle"
             self.gui.emit("listen", active=False)
             if not self._abort_quiet:
+                self._conversation = False
                 if reason == "followup" and self._pending is not None:
                     self.submit_text("cancel", source="gui")
                 else:
@@ -717,6 +737,8 @@ class KernelSounder:
             elif reason == "followup" and self._awaiting is not None:
                 self._awaiting = None
                 self._ui("result", "No answer, so I left it.", "muted")
+            elif reason == "conversation":
+                self._end_conversation("Conversation ended.")
             else:
                 self._ui(
                     "result",
@@ -755,6 +777,11 @@ class KernelSounder:
             return
 
         self._state = "idle"
+        self._utterance_reason = reason
+        if reason == "conversation" and (result.uncertain or not result.text):
+            # Background talk or a cough: stay quiet, give up after a few in a row.
+            self._conversation_miss(result.text or "")
+            return
         if result.uncertain:
             msg = (
                 "I didn't catch which language that was. Please repeat in English or Arabic."
@@ -793,6 +820,32 @@ class KernelSounder:
             stt_ms=stt_ms,
             decode_count=getattr(result, "decode_count", 0),
         )
+        self._continue_conversation()
+
+    def _continue_conversation(self) -> None:
+        """Keep the conversation open: listen again once the reply has been spoken."""
+        if not self._conversation or self._stop.is_set():
+            return
+        if self._pending is not None or self._awaiting is not None:
+            return
+        self._followup_after_tts = True
+
+    def _conversation_miss(self, heard: str) -> None:
+        self._conv_misses += 1
+        logging.info("Conversation: ignored %r (%d/%d)", heard, self._conv_misses, CONVERSATION_MAX_MISSES)
+        if self._conv_misses >= CONVERSATION_MAX_MISSES:
+            self._end_conversation("Conversation ended.")
+            return
+        self._ui("listening", "Still listening… say “bye” to stop.", "muted")
+        self._followup_after_tts = True
+
+    def _end_conversation(self, message: str = "") -> None:
+        self._conversation = False
+        self._conv_misses = 0
+        if message:
+            self._ui("result", message, "muted")
+        else:
+            self._ui("idle")
 
     def _handle_text(
         self,
@@ -948,6 +1001,19 @@ class KernelSounder:
                     self._followup_after_tts = True
                 return
 
+            if parsed.intent == Intent.CONVERSATION_END:
+                self._conversation = False
+                self._conv_misses = 0
+
+            if (parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45) and \
+                    source == "voice" and self._utterance_reason == "conversation":
+                self._log(f"Conversation: not a command {text!r}", "info")
+                self._conversation_miss(text)
+                self._followup_after_tts = False
+                return
+            if parsed.intent not in (Intent.UNKNOWN,) and parsed.confidence >= 0.45:
+                self._conv_misses = 0
+
             if parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45:
                 fb = fallback_text(parsed.language, text)
                 self.gui.emit(
@@ -991,12 +1057,12 @@ class KernelSounder:
             if result.state == ValidationState.NEEDS_CONFIRM:
                 self._pending = (parsed, result)
                 self._pending_at = time.monotonic()
-                target = result.resolved_path.name if result.resolved_path else "that item"
+                prompt = self._confirm_prompt(result)
                 self.gui.emit("confirm_ready", ready=True)
-                self._log(f"PENDING DELETE {target}", "warn")
+                self._log(f"PENDING {prompt}", "warn")
                 self._log_timing(0.0)
-                self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
-                self.tts.speak(f"Delete {target}? Say confirm or cancel.")
+                self._ui("confirm", f"{prompt}  Say confirm or cancel.", "warn")
+                self.tts.speak(f"{prompt} Say confirm or cancel.")
                 if self.mic is not None:
                     self._followup_after_tts = True
                 return
@@ -1010,6 +1076,13 @@ class KernelSounder:
                     confidence=commands[index + 1].confidence,
                     slots=slots,
                 )
+
+    @staticmethod
+    def _confirm_prompt(result: ValidationResult) -> str:
+        if getattr(result, "confirm_prompt", ""):
+            return result.confirm_prompt
+        target = result.resolved_path.name if result.resolved_path else "that item"
+        return f"Delete {target}?"
 
     def _run_pending_delete(self) -> None:
         if not self._pending:
@@ -1114,7 +1187,7 @@ class KernelSounder:
             preview = ", ".join(names[:6]) + ("…" if len(names) > 6 else "")
             shown = f"{outcome.spoken} {preview}"
         self._ui("result", shown, "ok" if outcome.ok else "bad")
-        self.tts.speak(outcome.spoken)
+        self.tts.speak(outcome.spoken, alt=getattr(outcome, "spoken_alt", "") or None)
 
     def _monitor_loop(self) -> None:
         psutil.cpu_percent(interval=None)

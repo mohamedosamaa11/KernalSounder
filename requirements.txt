@@ -7,5 +7,7 @@ comtypes>=1.2; sys_platform == "win32"
 onnxruntime>=1.16
 faster-whisper>=1.0.3
 webrtcvad-wheels>=2.0.11
+# Excel files for the data commands (pure Python, imported only when an .xlsx is used)
+openpyxl>=3.1
 # Optional: only for --stt google (cloud recognizer, needs internet)
 SpeechRecognition>=3.10
