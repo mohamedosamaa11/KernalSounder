@@ -741,10 +741,23 @@ class STTEngine:
         self._ensure_multilingual(reason="first-auto-utterance")
         model = self._model
 
+        # Language detection runs on the audio before decoding, so a prompt does not
+        # bias it. When the previous utterance was English, decode with the English
+        # vocabulary prompt (app names, vocabulary.txt): names like "Anas", "Ahmed"
+        # and app names come out right far more often. Arabic keeps the promptless
+        # pass (an Arabic prompt can flip open/close). A language change costs one
+        # extra decode, once.
+        en_first = self._last_language == "en"
+        en_prompt = self._build_prompt("en") if en_first else None
         draft, detected, prob, _lp = self._transcribe_once(
-            samples, None, None, model=model,
+            samples, None, en_prompt, model=model,
         )
         detected = _normalize_lang_code(detected)
+        if en_prompt and detected != "en":
+            draft, detected, prob, _lp = self._transcribe_once(
+                samples, None, None, model=model,
+            )
+            detected = _normalize_lang_code(detected)
         low = STT_LANG_MIN_PROB
         high = STT_LANG_HIGH_PROB
 

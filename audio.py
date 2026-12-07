@@ -139,7 +139,11 @@ class CommandRecorder:
     def uses_webrtc(self) -> bool:
         return self._vad is not None
 
-    def reset(self, start_timeout: float = CAPTURE_START_TIMEOUT_SEC) -> None:
+    def reset(self, start_timeout: float = CAPTURE_START_TIMEOUT_SEC,
+              min_speech: float = CAPTURE_MIN_SPEECH_SEC) -> None:
+        """min_speech: shorter blips are treated as noise. Follow-ups and the
+        conversation lower it so one-word answers ("yes", "bye") are not dropped."""
+        self._min_speech = min_speech
         self._chunks: List[np.ndarray] = []
         self._first_voiced: Optional[int] = None
         self._speech_sec = 0.0
@@ -150,7 +154,7 @@ class CommandRecorder:
 
     @property
     def heard_speech(self) -> bool:
-        return self._speech_sec >= CAPTURE_MIN_SPEECH_SEC
+        return self._speech_sec >= getattr(self, "_min_speech", CAPTURE_MIN_SPEECH_SEC)
 
     def is_voiced(self, chunk: np.ndarray) -> bool:
         """Public speech/no-speech decision for one chunk (updates the noise floor)."""

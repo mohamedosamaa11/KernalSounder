@@ -207,7 +207,30 @@ class AppCatalog:
             return None
         return best
 
+    def _best_by_sound(self, spoken: str) -> Optional[Tuple[AppEntry, float]]:
+        """Arabic-script names ("سبوتيفاي", "ديسكورد") matched by sound."""
+        from translit import sound_key
+
+        target = sound_key(spoken)
+        if len(target) < 2:
+            return None
+        best: Optional[Tuple[AppEntry, float]] = None
+        with self._lock:
+            apps = list(self._apps)
+        for app in apps:
+            keys = [sound_key(app.name)] + [sound_key(w) for w in app.key.split() if len(w) >= 3]
+            score = max(difflib.SequenceMatcher(None, target, k).ratio() for k in keys if k) * 0.95
+            if app.denied:
+                score += 0.001
+            if best is None or score > best[1] or (score == best[1] and len(app.name) < len(best[0].name)):
+                best = (app, score)
+        return best
+
     def _best(self, spoken: str) -> Optional[Tuple[AppEntry, float]]:
+        from translit import has_arabic
+
+        if has_arabic(spoken):
+            return self._best_by_sound(spoken)
         spoken = ALIASES.get(_norm(spoken), spoken)
         query, compact = _key(spoken), _compact(spoken)
         if not query:

@@ -55,9 +55,11 @@ WAKE_ENABLED = _env_bool("KS_WAKE", True)
 WAKE_MODEL = _env("KS_WAKE_MODEL", "hey_nova.npz")
 WAKE_PHRASE = _env("KS_WAKE_PHRASE", "Hey Nova")
 WAKE_THRESHOLD = _env_float("KS_WAKE_THRESHOLD", 0.5)
-# Second stage: Whisper re-check of the wake word. Off by default on weak PCs —
-# it loads STT and burns a core. Set KS_WAKE_VERIFY=1 on a stronger machine.
-WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", False)
+CPU_CORES = os.cpu_count() or 1
+# Second stage: Whisper re-check of the wake word. A false wake costs more than
+# the check (bar opens, a full STT pass runs), so it is on wherever there are
+# cores to spare and off on small VMs (<= 2-3 cores). KS_WAKE_VERIFY overrides.
+WAKE_VERIFY = _env_bool("KS_WAKE_VERIFY", CPU_CORES >= 4)
 WAKE_VERIFY_SEC = 1.8
 WAKE_COOLDOWN_SEC = 1.5
 # Skip ONNX wake inference while the mic is quiet (biggest idle-CPU win).
@@ -105,8 +107,9 @@ WAKE_WORDS_TO_STRIP = (
 
 # --- Command capture (voice activity detection) -------------------------------
 VAD_AGGRESSIVENESS = 2
-# Weak VMs need a long window — STT warm-up can eat several seconds after wake.
-CAPTURE_START_TIMEOUT_SEC = _env_float("KS_CAPTURE_START", 12.0)
+# Whisper is warmed BEFORE the listen window opens (_begin_capture), so the
+# window only has to cover the user starting to talk.
+CAPTURE_START_TIMEOUT_SEC = _env_float("KS_CAPTURE_START", 6.0)
 CAPTURE_END_SILENCE_SEC = _env_float("KS_CAPTURE_END_SILENCE", 0.85)
 CAPTURE_MAX_SEC = _env_float("KS_CAPTURE_MAX", 8.0)
 CAPTURE_MIN_SPEECH_SEC = 0.25
@@ -134,8 +137,10 @@ else:
     WHISPER_MODEL = _WHISPER_MULTI_DEFAULT
 WHISPER_MODEL_AR_FALLBACK = _env("KS_WHISPER_MODEL_FALLBACK", "tiny")
 WHISPER_COMPUTE_TYPE = _env("KS_WHISPER_COMPUTE", "int8")
-# One thread — dual threads fight on weak VMs without AVX.
-WHISPER_THREADS = max(1, int(_env_float("KS_WHISPER_THREADS", 1)))
+# One thread on small VMs (threads fight there); up to 4 on real multi-core PCs
+# (measured: 1046 ms -> 611 ms per command on a 16-core laptop, same accuracy).
+_WHISPER_THREADS_DEFAULT = 1 if CPU_CORES <= 2 else min(4, CPU_CORES // 2)
+WHISPER_THREADS = max(1, int(_env_float("KS_WHISPER_THREADS", _WHISPER_THREADS_DEFAULT)))
 # Weak-machine defaults: greedy decode. Raise KS_WHISPER_BEAM / BEST_OF on a strong PC.
 WHISPER_BEAM_SIZE = int(_env_float("KS_WHISPER_BEAM", 1))
 WHISPER_BEST_OF = int(_env_float("KS_WHISPER_BEST_OF", 1))
@@ -180,6 +185,16 @@ TTS_VOLUME = 0.9
 # Preferred voice name (substring). Windows: Zira / Mark / David (the newer OneCore
 # voices are tried first). Linux: an espeak voice such as mb-us1 or en-us+f3.
 TTS_VOICE = _env("KS_VOICE", "Zira" if IS_WINDOWS else "mb-us1")
+# Natural neural voices (Microsoft Edge read-aloud service via edge-tts, online,
+# no key). Falls back to the system voice above when offline or refused.
+# KS_TTS=system keeps everything local.
+TTS_ENGINE = _env("KS_TTS", "neural").lower()
+# Modern Standard Arabic voice (clearer than a dialect for most listeners).
+# Alternatives: ar-SA-HamedNeural (male), ar-EG-SalmaNeural (Egyptian).
+TTS_VOICE_AR = _env("KS_VOICE_AR", "ar-SA-ZariyahNeural")
+TTS_VOICE_EN = _env("KS_VOICE_EN", "en-US-AvaMultilingualNeural")
+TTS_CACHE_DIR = MODELS_DIR / "tts_cache"
+TTS_CACHE_MAX = int(_env_float("KS_TTS_CACHE", 300))
 
 # --- UI -----------------------------------------------------------------------
 SHOW_IDLE_PILL = _env_bool("KS_IDLE_PILL", True)
@@ -196,6 +211,24 @@ OVERLAY_FRAME_MS = int(_env_float("KS_OVERLAY_FRAME_MS", _OVERLAY_FRAME_DEFAULT)
 MASCOT_ANIM = _env_bool("KS_MASCOT_ANIM", not IS_LINUX)
 # Defer scanning installed apps until first open/close (saves startup CPU/RAM).
 LAZY_APP_CATALOG = _env_bool("KS_LAZY_APPS", True)
+
+# --- Online understanding (cloud_speech.py) ------------------------------------
+# On: Google speech (Egyptian Arabic + English in parallel), or Gemini when a key
+# is set (KS_GEMINI_API_KEY / GEMINI_API_KEY), with offline Whisper as fallback.
+# Off (KS_CLOUD=0): nothing leaves the computer.
+CLOUD_SPEECH = _env_bool("KS_CLOUD", True)
+# Arabic code for Google speech. ar-EG also understands Modern Standard Arabic;
+# use ar-SA for MSA-only speakers.
+GOOGLE_STT_ARABIC = _env("KS_GOOGLE_AR", "ar-EG")
+
+# --- Conversation mode --------------------------------------------------------
+# Say the wake word once; after each reply Nova keeps listening for the next
+# command (no wake word) until this much silence, "bye"/"thanks", or the stop
+# button. Background talk that is not a command is ignored quietly and ends the
+# conversation after CONVERSATION_MAX_MISSES in a row.
+CONVERSATION_MODE = _env_bool("KS_CONVERSATION", True)
+CONVERSATION_IDLE_SEC = _env_float("KS_CONVERSATION_IDLE", 8.0)
+CONVERSATION_MAX_MISSES = int(_env_float("KS_CONVERSATION_MISSES", 2))
 
 # --- Local triggers (folder / time / app) ------------------------------------
 # On by default everywhere so Automations the user adds actually fire.

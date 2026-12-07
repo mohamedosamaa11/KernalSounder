@@ -63,6 +63,16 @@ class Intent(str, Enum):
     CONFIRM = "CONFIRM"
     CANCEL = "CANCEL"
     DANGEROUS = "DANGEROUS"
+    DATE_QUERY = "DATE_QUERY"
+    FILE_WRITE = "FILE_WRITE"
+    FILE_READ = "FILE_READ"
+    FILE_SEARCH = "FILE_SEARCH"
+    DATA_DELETE_COLUMN = "DATA_DELETE_COLUMN"
+    DATA_DELETE_ROWS = "DATA_DELETE_ROWS"
+    DATA_STATS = "DATA_STATS"
+    DATA_DASHBOARD = "DATA_DASHBOARD"
+    UNDO = "UNDO"
+    CONVERSATION_END = "CONVERSATION_END"
     UNKNOWN = "UNKNOWN"
 
 
@@ -85,10 +95,18 @@ class ValidationResult:
     app_id: Optional[str] = None
     catalog_app: Optional[object] = None
     close_query: Optional[str] = None
+    confirm_prompt: str = ""
 
 
 class SecurityError(Exception):
     """Raised when a voice-derived action fails policy checks."""
+
+
+_SKILL_INTENTS = frozenset({
+    Intent.DATE_QUERY, Intent.FILE_WRITE, Intent.FILE_READ, Intent.FILE_SEARCH,
+    Intent.DATA_DELETE_COLUMN, Intent.DATA_DELETE_ROWS, Intent.DATA_STATS,
+    Intent.DATA_DASHBOARD, Intent.UNDO, Intent.CONVERSATION_END,
+})
 
 
 def ensure_workspace() -> Path:
@@ -210,6 +228,14 @@ def resolve_any_app(spoken_app: str):
     # Don't stall voice open/close on a cold catalog (Ubuntu VM .desktop scan).
     CATALOG.wait(1.0 if IS_LINUX else 5.0)
     found = CATALOG.find(key) or CATALOG.find(raw)
+    if found is None:
+        # "the spotify thing for me" -> try the leading words ("spotify thing", "spotify").
+        words = [w for w in key.split() if w not in {"the", "a", "my", "app", "application", "program",
+                                                    "thing", "for", "me", "please", "now"}]
+        for n in range(min(len(words), 3), 0, -1):
+            found = CATALOG.find(" ".join(words[:n]))
+            if found is not None:
+                break
     if found is not None:
         entry, _score = found
         if entry.denied:
@@ -223,6 +249,57 @@ def closable_process_names(app_id: str) -> list:
     return [n for n in names if n.lower() not in PROTECTED_PROCESS_NAMES]
 
 
+def _validate_skill(command: ParsedCommand) -> ValidationResult:
+    """Date answers, conversation control and workspace data files (datatools)."""
+    intent, slots = command.intent, command.slots
+    if intent == Intent.DATE_QUERY:
+        return ValidationResult(state=ValidationState.SAFE, reason="Answered from the local clock.",
+                                action=f"date_answer({slots.get('kind', 'today')})")
+    if intent == Intent.CONVERSATION_END:
+        return ValidationResult(state=ValidationState.SAFE, reason="Ends the conversation.",
+                                action="conversation_end()")
+
+    import datatools
+
+    try:
+        if intent == Intent.UNDO:
+            if not datatools.can_undo():
+                raise datatools.DataError("There is nothing to undo.")
+            return ValidationResult(state=ValidationState.SAFE, reason="Restores the last backup.",
+                                    action="undo()")
+        path = datatools.resolve_target(slots.get("file", ""), must_exist=intent != Intent.FILE_WRITE)
+    except datatools.DataError as exc:
+        return ValidationResult(state=ValidationState.BLOCKED, reason=str(exc))
+    name = path.name
+    if intent == Intent.DATA_DELETE_COLUMN:
+        column = slots.get("col", "")
+        return ValidationResult(
+            state=ValidationState.NEEDS_CONFIRM,
+            reason="Changes the file; a backup is kept so it can be undone.",
+            action=f"delete_column({name}, {column})",
+            resolved_path=path,
+            confirm_prompt=f"Delete column {column} from {name}?",
+        )
+    if intent == Intent.DATA_DELETE_ROWS:
+        query = slots.get("query", "")
+        return ValidationResult(
+            state=ValidationState.NEEDS_CONFIRM,
+            reason="Changes the file; a backup is kept so it can be undone.",
+            action=f"delete_rows({name}, contains={query!r})",
+            resolved_path=path,
+            confirm_prompt=f"Delete the rows with {query} from {name}?",
+        )
+    labels = {
+        Intent.FILE_WRITE: ("Appends text; a backup is kept.", f"append_text({name})"),
+        Intent.FILE_READ: ("Read-only.", f"read({name})"),
+        Intent.FILE_SEARCH: ("Read-only.", f"search({name}, {slots.get('query', '')!r})"),
+        Intent.DATA_STATS: ("Read-only.", f"stats({name}, {slots.get('col', 'all')})"),
+        Intent.DATA_DASHBOARD: ("Writes an HTML report next to the data.", f"dashboard({name})"),
+    }
+    reason, action = labels[intent]
+    return ValidationResult(state=ValidationState.SAFE, reason=reason, action=action, resolved_path=path)
+
+
 def validate(command: ParsedCommand) -> ValidationResult:
     """
     Map a parsed intent to a frozen, pre-defined action.
@@ -234,6 +311,9 @@ def validate(command: ParsedCommand) -> ValidationResult:
     slots = command.slots
 
     try:
+        if intent in _SKILL_INTENTS:
+            return _validate_skill(command)
+
         if intent == Intent.DANGEROUS:
             return ValidationResult(
                 state=ValidationState.BLOCKED,

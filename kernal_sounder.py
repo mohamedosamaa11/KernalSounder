@@ -42,6 +42,11 @@ from config import (
     EARCON,
     IDLE_STATS_SEC,
     LAZY_APP_CATALOG,
+    CONVERSATION_IDLE_SEC,
+    CONVERSATION_MAX_MISSES,
+    CONVERSATION_MODE,
+    CLOUD_SPEECH,
+    SPOKEN_APP_MAP,
     LOG_FILE,
     MIC_DEVICE,
     MONITOR_INTERVAL_SEC,
@@ -62,6 +67,7 @@ from config import (
     WAKE_THRESHOLD,
     WAKE_VERIFY,
     WAKE_VERIFY_SEC,
+    WHISPER_DIR,
     WHISPER_MODEL,
     WORKSPACE,
 )
@@ -112,6 +118,14 @@ class KernelSounder:
         self._busy = threading.Lock()
         self._pending: Optional[PendingDelete] = None
         self._awaiting: Optional[dict] = None
+        self._conversation = False
+        self._conv_misses = 0
+        self._utterance_reason = ""
+        self.cloud = None
+        if CLOUD_SPEECH and getattr(args, "stt", "whisper") != "offline":
+            from cloud_speech import CloudSpeech
+
+            self.cloud = CloudSpeech()
         self._pending_at = 0.0
         self._state = "idle"
         self._capture_reason = ""
@@ -294,9 +308,9 @@ class KernelSounder:
                 self.tts.speak("Language switch failed.")
             return
         labels = {
-            "auto": ("Auto bilingual mode.", "وضع تلقائي عربي وانجليزي."),
+            "auto": ("Auto bilingual mode.", "الوضع التلقائي: العربية والإنجليزية."),
             "en": ("English mode.", "English mode."),
-            "ar": ("Arabic mode. You can say افتح جوجل.", "وضع عربي. تقدر تقول افتح جوجل."),
+            "ar": ("Arabic mode. You can say افتح جوجل.", "الوضع العربي. يمكنك أن تقول: افتح جوجل."),
         }
         en_msg, ar_msg = labels.get(applied, labels["auto"])
         spoken = ar_msg if applied == "ar" else en_msg
@@ -492,6 +506,9 @@ class KernelSounder:
                 if self._pending is not None or self._awaiting is not None:
                     self._begin_capture("followup")
                     continue
+                if self._conversation:
+                    self._begin_capture("conversation")
+                    continue
             if self._manual.is_set():
                 self._manual.clear()
                 self._begin_capture("button")
@@ -596,11 +613,14 @@ class KernelSounder:
         self._finish_now.clear()
         self._abort_quiet = False
         self._capture_reason = reason
-        if reason in {"wake", "button"} and not self.stt.is_model_ready():
+        cloud_ready = self.cloud is not None and self.cloud.online
+        if reason in {"wake", "button"} and not cloud_ready and not self.stt.is_model_ready():
             self._state = "warming"
             self.gui.emit("listen", active=True)
+            downloaded = (WHISPER_DIR / str(self.stt.model_name or "") / "model.bin").is_file()
             self._ui(
                 "thinking",
+                "Loading the speech model… wait for the beep." if downloaded else
                 "First-time speech download… wait for the beep (or run download_models.py).",
                 "muted",
             )
@@ -660,7 +680,13 @@ class KernelSounder:
         start_timeout = CAPTURE_START_TIMEOUT_SEC
         if reason == "followup":
             start_timeout = max(6.0, CAPTURE_START_TIMEOUT_SEC * 0.6)
-        self.recorder.reset(start_timeout=start_timeout)
+        elif reason == "conversation":
+            start_timeout = CONVERSATION_IDLE_SEC
+        if reason in {"wake", "button"}:
+            self._conversation = CONVERSATION_MODE
+            self._conv_misses = 0
+        short_answers_ok = reason in {"followup", "conversation"}
+        self.recorder.reset(start_timeout=start_timeout, min_speech=0.12 if short_answers_ok else 0.25)
         self._capture_reason = reason
         self._capture_t0 = time.monotonic()
         self._state = "capture"
@@ -668,10 +694,11 @@ class KernelSounder:
         if reason in {"wake", "button"} and EARCON:
             play_earcon("wake")
         if reason == "followup" and self._pending is not None:
-            target = self._pending[1].resolved_path.name if self._pending[1].resolved_path else "it"
-            self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
+            self._ui("confirm", f"{self._confirm_prompt(self._pending[1])}  Say confirm or cancel.", "warn")
         elif reason == "followup" and self._awaiting is not None:
             self._ui("listening", self._awaiting["question"], "info")
+        elif reason == "conversation":
+            self._ui("listening", "Still listening… say “bye” to stop.", "muted")
         else:
             self._ui("listening", "Listening… speak now.", "muted")
 
@@ -683,6 +710,7 @@ class KernelSounder:
             self._state = "idle"
             self.gui.emit("listen", active=False)
             if not self._abort_quiet:
+                self._conversation = False
                 if reason == "followup" and self._pending is not None:
                     self.submit_text("cancel", source="gui")
                 else:
@@ -717,6 +745,8 @@ class KernelSounder:
             elif reason == "followup" and self._awaiting is not None:
                 self._awaiting = None
                 self._ui("result", "No answer, so I left it.", "muted")
+            elif reason == "conversation":
+                self._end_conversation("Conversation ended.")
             else:
                 self._ui(
                     "result",
@@ -724,7 +754,82 @@ class KernelSounder:
                     "muted",
                 )
 
+    def _cloud_apps(self) -> list:
+        names = []
+        if self._apps_ready:
+            try:
+                from app_catalog import CATALOG
+
+                names = CATALOG.allowed_names()
+            except Exception:
+                names = []
+        return names or sorted({k for k in SPOKEN_APP_MAP if k.isascii()})
+
+    @staticmethod
+    def _cloud_files() -> list:
+        try:
+            return sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:60]
+        except OSError:
+            return []
+
+    def _cloud_to_parsed(self, cloud) -> Optional[list]:
+        """Gemini's command, unless the rules refuse it or a follow-up answer is expected."""
+        rules = parse_commands(cloud.text, language=cloud.language) if cloud.text else []
+        if rules and rules[0].intent == Intent.DANGEROUS:
+            return rules
+        if self._pending is not None or self._awaiting is not None:
+            return None
+        try:
+            intent = Intent[cloud.intent]
+        except KeyError:
+            intent = Intent.UNKNOWN
+        if intent == Intent.UNKNOWN or cloud.confidence < 0.45:
+            return rules if rules and rules[0].intent != Intent.UNKNOWN else None
+        return [ParsedCommand(intent=intent, slots=dict(cloud.slots), raw_text=cloud.text or intent.value,
+                              confidence=max(0.9, cloud.confidence), language=cloud.language or "en")]
+
+    def _handle_cloud_audio(self, audio, reason: str, capture_ms: float) -> bool:
+        """True when handled online; False means offline, so use Whisper."""
+        cloud = self.cloud.understand(audio, apps=self._cloud_apps(), files=self._cloud_files())
+        if cloud is None:
+            if not self.cloud.online:
+                self.gui.emit("status", text="Offline — using the local speech model.")
+            return False
+        self._state = "idle"
+        self._utterance_reason = reason
+        logging.info("CLOUD %s %.0fms lang=%s intent=%s slots=%s text=%r", cloud.source, cloud.ms,
+                     cloud.language, cloud.intent, cloud.slots, cloud.text)
+        self.gui.emit("status", text=f"heard via {cloud.source}")
+        if not cloud.text and (not cloud.intent or cloud.intent == "UNKNOWN"):
+            if reason == "conversation":
+                self._conversation_miss("")
+            elif reason == "followup" and self._pending is not None:
+                self._ui("result", "Say confirm or cancel.", "warn")
+                self.tts.speak("Please say confirm or cancel.")
+                self._followup_after_tts = True
+            else:
+                self._awaiting = None
+                self._ui("result", "Sorry, I didn't catch that.", "muted")
+            return True
+        self._handle_text(
+            cloud.text or (cloud.intent or ""),
+            source="voice",
+            language=cloud.language or None,
+            capture_ms=capture_ms,
+            stt_ms=cloud.ms,
+            decode_count=0,
+            preparsed=self._cloud_to_parsed(cloud) if cloud.intent else None,
+        )
+        self._continue_conversation()
+        return True
+
     def _handle_audio(self, audio, reason: str, capture_ms: float = 0.0) -> None:
+        if self.cloud is not None and self.cloud.online:
+            try:
+                if self._handle_cloud_audio(audio, reason, capture_ms):
+                    return
+            except Exception:
+                logging.exception("Cloud understanding failed; using the local model")
         try:
             if not self.stt.ready.is_set():
                 self._ui("thinking", "Loading the speech model…", "muted")
@@ -755,11 +860,16 @@ class KernelSounder:
             return
 
         self._state = "idle"
+        self._utterance_reason = reason
+        if reason == "conversation" and (result.uncertain or not result.text):
+            # Background talk or a cough: stay quiet, give up after a few in a row.
+            self._conversation_miss(result.text or "")
+            return
         if result.uncertain:
             msg = (
                 "I didn't catch which language that was. Please repeat in English or Arabic."
                 if (result.language or "en") != "ar"
-                else "مش فاهم اللغة كويس. قول تاني بالعربي او بالانجليزي."
+                else "لم أتعرّف على اللغة جيدًا. من فضلك أعد بالعربية أو بالإنجليزية."
             )
             self.gui.emit("status", text=f"language uncertain ({result.language or '?'} "
                                          f"{result.language_probability:.0%})")
@@ -793,6 +903,32 @@ class KernelSounder:
             stt_ms=stt_ms,
             decode_count=getattr(result, "decode_count", 0),
         )
+        self._continue_conversation()
+
+    def _continue_conversation(self) -> None:
+        """Keep the conversation open: listen again once the reply has been spoken."""
+        if not self._conversation or self._stop.is_set():
+            return
+        if self._pending is not None or self._awaiting is not None:
+            return
+        self._followup_after_tts = True
+
+    def _conversation_miss(self, heard: str) -> None:
+        self._conv_misses += 1
+        logging.info("Conversation: ignored %r (%d/%d)", heard, self._conv_misses, CONVERSATION_MAX_MISSES)
+        if self._conv_misses >= CONVERSATION_MAX_MISSES:
+            self._end_conversation("Conversation ended.")
+            return
+        self._ui("listening", "Still listening… say “bye” to stop.", "muted")
+        self._followup_after_tts = True
+
+    def _end_conversation(self, message: str = "") -> None:
+        self._conversation = False
+        self._conv_misses = 0
+        if message:
+            self._ui("result", message, "muted")
+        else:
+            self._ui("idle")
 
     def _handle_text(
         self,
@@ -802,6 +938,7 @@ class KernelSounder:
         capture_ms: float = 0.0,
         stt_ms: float = 0.0,
         decode_count: int = 0,
+        preparsed: Optional[list] = None,
     ) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
@@ -817,6 +954,7 @@ class KernelSounder:
                 capture_ms=capture_ms,
                 stt_ms=stt_ms,
                 decode_count=decode_count,
+                preparsed=preparsed,
             )
         except Exception as exc:
             logging.exception("Command pipeline failed")
@@ -835,6 +973,7 @@ class KernelSounder:
         capture_ms: float = 0.0,
         stt_ms: float = 0.0,
         decode_count: int = 0,
+        preparsed: Optional[list] = None,
     ) -> None:
         total_t0 = time.monotonic()
         self.gui.emit("heard", text=text)
@@ -844,7 +983,7 @@ class KernelSounder:
             lang_note = f" [{language}]" if language else ""
             self._ui("thinking", f"“{text}”{lang_note}", "info")
         nlu_t0 = time.monotonic()
-        commands = parse_commands(text, language=language)
+        commands = preparsed or parse_commands(text, language=language)
         nlu_ms = (time.monotonic() - nlu_t0) * 1000.0
         parsed = commands[0]
         slots = ", ".join(f"{k}={v}" for k, v in parsed.slots.items())
@@ -948,6 +1087,19 @@ class KernelSounder:
                     self._followup_after_tts = True
                 return
 
+            if parsed.intent == Intent.CONVERSATION_END:
+                self._conversation = False
+                self._conv_misses = 0
+
+            if (parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45) and \
+                    source == "voice" and self._utterance_reason == "conversation":
+                self._log(f"Conversation: not a command {text!r}", "info")
+                self._conversation_miss(text)
+                self._followup_after_tts = False
+                return
+            if parsed.intent not in (Intent.UNKNOWN,) and parsed.confidence >= 0.45:
+                self._conv_misses = 0
+
             if parsed.intent == Intent.UNKNOWN or parsed.confidence < 0.45:
                 fb = fallback_text(parsed.language, text)
                 self.gui.emit(
@@ -991,12 +1143,12 @@ class KernelSounder:
             if result.state == ValidationState.NEEDS_CONFIRM:
                 self._pending = (parsed, result)
                 self._pending_at = time.monotonic()
-                target = result.resolved_path.name if result.resolved_path else "that item"
+                prompt = self._confirm_prompt(result)
                 self.gui.emit("confirm_ready", ready=True)
-                self._log(f"PENDING DELETE {target}", "warn")
+                self._log(f"PENDING {prompt}", "warn")
                 self._log_timing(0.0)
-                self._ui("confirm", f"Delete {target}?  Say confirm or cancel.", "warn")
-                self.tts.speak(f"Delete {target}? Say confirm or cancel.")
+                self._ui("confirm", f"{prompt}  Say confirm or cancel.", "warn")
+                self.tts.speak(f"{prompt} Say confirm or cancel.")
                 if self.mic is not None:
                     self._followup_after_tts = True
                 return
@@ -1010,6 +1162,13 @@ class KernelSounder:
                     confidence=commands[index + 1].confidence,
                     slots=slots,
                 )
+
+    @staticmethod
+    def _confirm_prompt(result: ValidationResult) -> str:
+        if getattr(result, "confirm_prompt", ""):
+            return result.confirm_prompt
+        target = result.resolved_path.name if result.resolved_path else "that item"
+        return f"Delete {target}?"
 
     def _run_pending_delete(self) -> None:
         if not self._pending:
@@ -1114,7 +1273,7 @@ class KernelSounder:
             preview = ", ".join(names[:6]) + ("…" if len(names) > 6 else "")
             shown = f"{outcome.spoken} {preview}"
         self._ui("result", shown, "ok" if outcome.ok else "bad")
-        self.tts.speak(outcome.spoken)
+        self.tts.speak(outcome.spoken, alt=getattr(outcome, "spoken_alt", "") or None)
 
     def _monitor_loop(self) -> None:
         psutil.cpu_percent(interval=None)

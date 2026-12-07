@@ -306,7 +306,9 @@ class TriggerEngine:
                             continue
                         if not fnmatch.fnmatch(entry.name, trig.pattern):
                             continue
-                        found[str(Path(entry.path).resolve())] = entry.stat(follow_symlinks=False).st_mtime
+                        # The root was resolved at load time, so entry.path is already
+                        # absolute; resolving every file on every poll was wasted I/O.
+                        found[entry.path] = entry.stat(follow_symlinks=False).st_mtime
                     except OSError:
                         continue
         except OSError as exc:
@@ -361,6 +363,8 @@ class TriggerEngine:
         return fired
 
     def _poll_folder(self, trig: Trigger) -> bool:
+        # Note: a folder's own mtime is not a reliable "something was added" signal
+        # on Windows (it did not change on file creation in testing), so always list.
         current = self._scan_folder(trig)
         seen = self._folder_seen.setdefault(trig.id, {})
         hit = False
